@@ -98,4 +98,5 @@ Both set and clear use the same paths (with `basePrefix` for workspace-scoped co
 
 | Date | Change |
 |------|--------|
+| 2026-12-11 | Added `AUTH_COOKIE_SECURE` (`auto`/`true`/`false`) + `TRUST_PROXY` handling so `Path`-matched set/clear cookie attributes (including `Secure` via `formatCookie()`/`formatClearCookie()` and `appendSetCookie()` deduplication) stay aligned behind TLS-terminating Ingress/proxies. |
 | 2026-06-13 | Updated cookie path table to reflect that `nocr_token` now uses `${basePrefix}/route/${id}/` (with basePrefix), as corrected by ADR-019. Updated Alternative A to note it was later adopted. Added cross-reference to ADR-019. |

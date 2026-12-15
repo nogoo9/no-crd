@@ -1,5 +1,37 @@
+import { getLogger } from "@logtape/logtape";
 import { getEnv, parseConfig } from "./helpers.js";
 import type { SchemaItem } from "./types.js";
+
+const logger = getLogger(["nogoo9", "config", "server"]);
+
+export type TrustProxyConfig = boolean | number | string | string[];
+
+/**
+ * Parses `TRUST_PROXY` configuration strings into a Fastify `trustProxy` value.
+ */
+export function parseTrustProxy(raw?: string): TrustProxyConfig {
+	if (raw === undefined) {
+		return false;
+	}
+	const trimmed = raw.trim();
+	if (trimmed === "" || trimmed.toLowerCase() === "false") {
+		return false;
+	}
+	if (trimmed.toLowerCase() === "true") {
+		return true;
+	}
+	if (/^\d+$/.test(trimmed)) {
+		return Number(trimmed);
+	}
+	if (trimmed.includes(",")) {
+		const parts = trimmed
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean);
+		return parts.length > 0 ? parts : false;
+	}
+	return trimmed;
+}
 
 export const serverSchema = {
 	transport: {
@@ -25,6 +57,45 @@ export const serverSchema = {
 			return val ? Number(val) : this.defaultVal;
 		},
 	} satisfies SchemaItem<number>,
+
+	internalPort: {
+		cli: "--internal-port",
+		env: "INTERNAL_PORT",
+		defaultVal: 3001,
+		allowed: "Number",
+		description:
+			"Pod-internal HTTP port for peer session-key exchange (never exposed on Service/Ingress).",
+		get value(): number {
+			const val = getEnv(this.env);
+			if (!val) return this.defaultVal;
+			const parsed = Number(val);
+			if (
+				!Number.isFinite(parsed) ||
+				!Number.isInteger(parsed) ||
+				parsed < 1 ||
+				parsed > 65535
+			) {
+				logger.warn(
+					"Invalid INTERNAL_PORT value: {val}. Falling back to default {defaultVal}.",
+					{ val, defaultVal: this.defaultVal },
+				);
+				return this.defaultVal;
+			}
+			return parsed;
+		},
+	} satisfies SchemaItem<number>,
+
+	trustProxy: {
+		cli: "--trust-proxy",
+		env: "TRUST_PROXY",
+		defaultVal: "false" as TrustProxyConfig,
+		allowed: "String",
+		description:
+			"Fastify trustProxy setting (false, true, hop count, loopback, or comma-separated CIDRs).",
+		get value(): TrustProxyConfig {
+			return parseTrustProxy(getEnv(this.env) ?? "false");
+		},
+	} satisfies SchemaItem<TrustProxyConfig>,
 
 	host: {
 		cli: "-H, --host",

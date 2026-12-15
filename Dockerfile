@@ -1,9 +1,9 @@
-FROM oven/bun:1-alpine AS base
+FROM oven/bun:1.2.15-alpine@sha256:37b37b8cefbf88956d4cbecbc5b3ac4b3f1a9fb051f745c98a4bc6f5f285aacb AS base
 WORKDIR /app
 
 FROM base AS deps
 COPY package.json bun.lock tsconfig.json tsconfig.options.json ./
-RUN bun install
+RUN bun install --frozen-lockfile
 
 FROM base AS builder
 COPY --from=deps /app/node_modules ./node_modules
@@ -24,7 +24,7 @@ RUN env BASE_URL=/docs/ bun run docs:build
 # Compile server entry to a standalone binary
 RUN bun build src/server-entry.ts --compile --outfile dist/server-entry
 
-FROM node:20-alpine AS runner
+FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 

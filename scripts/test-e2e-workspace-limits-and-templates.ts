@@ -20,113 +20,12 @@
  */
 
 import { execFileSync } from "node:child_process";
-
-const BASE_URL = process.env.BASE_URL || "http://localhost:8080/nocr";
-const TOKEN_URL =
-	process.env.TOKEN_URL ||
-	"http://localhost:8080/auth/realms/nogoo9/protocol/openid-connect/token";
-const NS = process.env.NAMESPACE || "nogoo9";
+import { fetchToken, makeMcpCall, NS, runKubectl } from "./e2e-helpers.js";
 
 interface TestTokens {
 	readToken: string;
 	writeToken: string;
 	adminToken: string;
-}
-
-function runKubectl(args: string[]): string {
-	try {
-		return execFileSync("kubectl", args, {
-			encoding: "utf-8",
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-	} catch (err: any) {
-		throw new Error(
-			`kubectl command failed: kubectl ${args.join(" ")}\nError: ${err.stderr || err.message}`,
-		);
-	}
-}
-
-async function fetchToken(username: string): Promise<string> {
-	const body = new URLSearchParams({
-		client_id: "nogoo9-mcp",
-		username,
-		password: "password",
-		grant_type: "password",
-		scope:
-			username === "admin"
-				? "openid mcp:read mcp:write nogoo9:admin"
-				: "openid mcp:read mcp:write",
-	});
-
-	const response = await fetch(TOKEN_URL, {
-		method: "POST",
-		headers: { "Content-Type": "application/x-www-form-urlencoded" },
-		body: body.toString(),
-	});
-
-	if (!response.ok) {
-		const text = await response.text();
-		throw new Error(`Failed to fetch token for ${username}: ${text}`);
-	}
-
-	const data = (await response.json()) as any;
-	return data.access_token;
-}
-
-async function makeMcpCall(token: string, method: string, params: any) {
-	const headers: Record<string, string> = {
-		"Content-Type": "application/json",
-		Accept: "application/json, text/event-stream",
-		Authorization: `Bearer ${token}`,
-	};
-
-	// 1. Initialize session
-	const initResponse = await fetch(`${BASE_URL}/mcp`, {
-		method: "POST",
-		headers,
-		body: JSON.stringify({
-			jsonrpc: "2.0",
-			method: "initialize",
-			params: {
-				protocolVersion: "2024-11-05",
-				capabilities: {},
-				clientInfo: { name: "e2e-limits-test", version: "1.0" },
-			},
-			id: 1,
-		}),
-	});
-
-	if (!initResponse.ok) {
-		return {
-			status: initResponse.status,
-			headers: initResponse.headers,
-			error: await initResponse.text(),
-		};
-	}
-
-	// 2. Execute target tool call
-	const callResponse = await fetch(`${BASE_URL}/mcp`, {
-		method: "POST",
-		headers,
-		body: JSON.stringify({
-			jsonrpc: "2.0",
-			method,
-			params,
-			id: 2,
-		}),
-	});
-
-	const text = await callResponse.text();
-	let json: any = null;
-	try {
-		json = JSON.parse(text);
-	} catch {}
-
-	return {
-		status: callResponse.status,
-		headers: callResponse.headers,
-		data: json || text,
-	};
 }
 
 async function cleanupTestResources() {

@@ -43,3 +43,9 @@ Implement three cohesive updates to the session/cookie lifecycle:
 - Reduced load on the OIDC Identity Provider since duplicate refresh requests are deduplicated.
 - Self-healing session cleanup: clients are immediately prompted to re-authenticate when their refresh token becomes invalid, rather than getting stuck in a loop.
 - Precise cookie lifetime management matching OIDC provider session durations.
+
+## Amendments
+
+| Date | Change |
+|------|--------|
+| 2026-12-11 | Implemented Issue `#33` upper-bound `min()` TTL clamping (`computeTokenCookieTtl` / `computeRefreshCookieTtl`) with `NaN`/`<= 0` guards, UI `POST /auth/set-refresh` seeding after PKCE exchange, transparent server-side `nocr_refresh` support on `nogoo9/auth-require-token="true"` workspaces, and `appendSetCookie` header preservation so rotated cookies and session cookies never overwrite one another. |

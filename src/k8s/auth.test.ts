@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+	_resetJwksCacheForTesting,
 	extractAdminRole,
 	extractTokenFromCookie,
 	extractUserIdentity,
 	hasRequiredRole,
 	hasRequiredScope,
+	InvalidUserIdentityError,
 	isAdminUser,
 	verifyAccessOrThrow,
 	verifyScopeOrThrow,
@@ -170,16 +172,21 @@ describe("hasRequiredRole", () => {
 	});
 
 	test("checks space/comma-separated role string", () => {
-		const payload = { roles: "user,admin viewer" };
-		expect(hasRequiredRole(payload, "admin", "$.roles")).toBe(true);
+		const payload = { roles: "user,editor viewer" };
+		expect(hasRequiredRole(payload, "editor", "$.roles")).toBe(true);
 		expect(hasRequiredRole(payload, "viewer", "$.roles")).toBe(true);
 		expect(hasRequiredRole(payload, "other", "$.roles")).toBe(false);
 	});
 
 	test("checks array role list", () => {
-		const payload = { roles: ["user", "admin"] };
-		expect(hasRequiredRole(payload, "admin", "$.roles")).toBe(true);
+		const payload = { roles: ["user", "editor"] };
+		expect(hasRequiredRole(payload, "editor", "$.roles")).toBe(true);
 		expect(hasRequiredRole(payload, "other", "$.roles")).toBe(false);
+	});
+
+	test("extractAdminRole delegates to extractUserRoles default $.roles fallback for admin bypass", () => {
+		const payload = { roles: "user,admin viewer" };
+		expect(hasRequiredRole(payload, "other", "$.roles")).toBe(true);
 	});
 
 	test("checks $.realm_access.roles default fallback", () => {
@@ -187,9 +194,23 @@ describe("hasRequiredRole", () => {
 		expect(hasRequiredRole(payload, "mcp-reader")).toBe(true);
 	});
 
-	test("checks direct properties fallback", () => {
-		const payload = { roles: ["reader"] };
-		expect(hasRequiredRole(payload, "reader")).toBe(true);
+	test("returns false on custom JSONPath when only $.roles exists", () => {
+		const payload = { roles: ["viewer"] };
+		expect(hasRequiredRole(payload, "viewer", "$.custom_roles")).toBe(true); // defaultRole fallback
+		expect(hasRequiredRole(payload, "user", "$.custom_roles")).toBe(false);
+	});
+
+	test("reads custom bracketed JSONPath and [SESSION_CLAIMS_SYMBOL] claims", () => {
+		const sym = Symbol.for("nogoo9.sessionClaims");
+		const customPayload = { custom: { roles: ["user"] } };
+		expect(hasRequiredRole(customPayload, "user", "$.custom.roles")).toBe(true);
+
+		const symPayload: Record<PropertyKey, unknown> = {
+			[sym]: { sub: "u1", roles: ["lead-dev"], scopes: ["mcp:read"] },
+		};
+		expect(hasRequiredRole(symPayload, "lead-dev", "$['custom'].roles")).toBe(
+			true,
+		);
 	});
 });
 
@@ -244,7 +265,17 @@ describe("verifyAccessOrThrow", () => {
 		expect(() => verifyAccessOrThrow(payload, "read")).not.toThrow();
 	});
 
-	test("passes if scope claim is completely missing but role is valid (scope bypass)", () => {
+	test("throws if scope claim is completely missing (fail-closed) even when role is valid", () => {
+		const payload = {
+			realm_access: { roles: ["read-role"] },
+		};
+		expect(() => verifyAccessOrThrow(payload, "read")).toThrow(
+			"Forbidden: Missing required scope: read-scope",
+		);
+	});
+
+	test("passes if AUTH_REQUIRED_READ_SCOPE is explicitly unset (empty string)", () => {
+		process.env.AUTH_REQUIRED_READ_SCOPE = "";
 		const payload = {
 			realm_access: { roles: ["read-role"] },
 		};
@@ -356,10 +387,10 @@ describe("defaultRole fallback checks", () => {
 		expect(hasRequiredRole(payload, "admin")).toBe(false);
 	});
 
-	test("hasRequiredScope returns true if scope is missing completely (bypassed)", () => {
+	test("hasRequiredScope fails closed (returns false) if scope is missing completely", () => {
 		const payload = {}; // missing scope completely
-		expect(hasRequiredScope(payload, "viewer")).toBe(true);
-		expect(hasRequiredScope(payload, "read")).toBe(true);
+		expect(hasRequiredScope(payload, "viewer")).toBe(false);
+		expect(hasRequiredScope(payload, "read")).toBe(false);
 	});
 });
 
@@ -410,11 +441,13 @@ describe("admin scope and access hierarchy", () => {
 		);
 	});
 
-	test("verifyAccessOrThrow(payload, 'admin') passes if admin scope is missing completely but admin role is present (scope bypass)", () => {
+	test("verifyAccessOrThrow(payload, 'admin') throws if admin scope is missing completely even when admin role is present", () => {
 		const payload = {
 			realm_access: { roles: ["admin"] },
 		};
-		expect(() => verifyAccessOrThrow(payload, "admin")).not.toThrow();
+		expect(() => verifyAccessOrThrow(payload, "admin")).toThrow(
+			"Forbidden: Missing required scope: nogoo9:admin",
+		);
 	});
 
 	test("verifyAccessOrThrow(payload, 'admin') throws if admin scope is present but role is missing completely", () => {
@@ -464,11 +497,11 @@ describe("admin scope and access hierarchy", () => {
 	});
 
 	describe("granular matrix combinations (ADR-020)", () => {
-		test("Missing scope + viewer role + workspace:write -> Allowed", () => {
+		test("Missing scope + viewer role + workspace:write -> Blocked (fail-closed)", () => {
 			const payload = { realm_access: { roles: ["viewer"] } };
-			expect(() =>
-				verifyAccessOrThrow(payload, "workspace:write"),
-			).not.toThrow();
+			expect(() => verifyAccessOrThrow(payload, "workspace:write")).toThrow(
+				"Forbidden: Missing required scope: nogoo9:write",
+			);
 		});
 
 		test("nogoo9:read scope + viewer role + workspace:write -> Blocked", () => {
@@ -653,5 +686,266 @@ describe("admin scope and access hierarchy", () => {
 				verifyTemplateAccessOrThrow(ann, validPayload, false, "and-tmpl"),
 			).not.toThrow();
 		});
+	});
+});
+
+describe("Phase 1 security hardening (alg binding, claims, JWKS cooldown, introspection, InvalidUserIdentityError)", () => {
+	const originalEnv = { ...process.env };
+
+	beforeEach(() => {
+		_resetJwksCacheForTesting();
+		delete process.env.JWT_SECRET;
+		delete process.env.JWT_PUBLIC_KEY;
+		delete process.env.JWKS_URI;
+		delete process.env.JWT_AUDIENCE;
+		delete process.env.OAUTH_CLIENT_ID;
+		delete process.env.AUTH_ISSUER;
+		delete process.env.JWT_ISSUER;
+		delete process.env.INTROSPECTION_ENDPOINT;
+		delete process.env.JWT_INTROSPECTION_ENDPOINT;
+		delete process.env.JWT_VERIFICATION_REQUIRED;
+		delete process.env.AUTH_ADMIN_USERS;
+	});
+
+	afterEach(() => {
+		_resetJwksCacheForTesting();
+		for (const key of Object.keys(process.env)) {
+			if (!(key in originalEnv)) {
+				delete process.env[key];
+			}
+		}
+		Object.assign(process.env, originalEnv);
+	});
+
+	async function signHs256(
+		header: Record<string, unknown>,
+		payload: Record<string, unknown>,
+		secret: string,
+	): Promise<string> {
+		const h = Buffer.from(JSON.stringify(header)).toString("base64url");
+		const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
+		const key = await crypto.subtle.importKey(
+			"raw",
+			new TextEncoder().encode(secret),
+			{ name: "HMAC", hash: { name: "SHA-256" } },
+			false,
+			["sign"],
+		);
+		const sig = await crypto.subtle.sign(
+			"HMAC",
+			key,
+			new TextEncoder().encode(`${h}.${p}`),
+		);
+		return `${h}.${p}.${Buffer.from(sig).toString("base64url")}`;
+	}
+
+	test("rejects alg=none, missing alg, and HS256 when asymmetric keys are configured", async () => {
+		process.env.JWT_SECRET = "super-secret-hmac-key";
+		const future = Math.floor(Date.now() / 1000) + 300;
+
+		const noneHeader = Buffer.from(JSON.stringify({ alg: "none" })).toString(
+			"base64url",
+		);
+		const payloadB64 = Buffer.from(
+			JSON.stringify({ sub: "alice", exp: future }),
+		).toString("base64url");
+		await expect(verifyToken(`${noneHeader}.${payloadB64}.`)).rejects.toThrow(
+			"Unsupported token algorithm",
+		);
+
+		const missingAlgHeader = Buffer.from(JSON.stringify({})).toString(
+			"base64url",
+		);
+		await expect(
+			verifyToken(`${missingAlgHeader}.${payloadB64}.sig`),
+		).rejects.toThrow("Unsupported token algorithm");
+
+		const hsToken = await signHs256(
+			{ alg: "HS256" },
+			{ sub: "alice", exp: future },
+			"super-secret-hmac-key",
+		);
+		expect((await verifyToken(hsToken)).sub).toBe("alice");
+
+		process.env.JWT_PUBLIC_KEY =
+			"-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----";
+		await expect(verifyToken(hsToken)).rejects.toThrow(
+			"Algorithm HS256 is not allowed when asymmetric keys are configured",
+		);
+	});
+
+	test("enforces exp (including 0 and missing exp), nbf (with 30s skew), iss, and OAUTH_CLIENT_ID aud fallback", async () => {
+		process.env.JWT_SECRET = "super-secret-hmac-key";
+		process.env.AUTH_ISSUER = "https://idp.example.com/realms/nogoo9";
+		process.env.OAUTH_CLIENT_ID = "nogoo9-ui";
+		const now = Math.floor(Date.now() / 1000);
+
+		const expZero = await signHs256(
+			{ alg: "HS256" },
+			{ sub: "alice", exp: 0, iss: process.env.AUTH_ISSUER, aud: "nogoo9-ui" },
+			"super-secret-hmac-key",
+		);
+		await expect(verifyToken(expZero)).rejects.toThrow("Token has expired");
+
+		const missingExp = await signHs256(
+			{ alg: "HS256" },
+			{ sub: "alice", iss: process.env.AUTH_ISSUER, aud: "nogoo9-ui" },
+			"super-secret-hmac-key",
+		);
+		await expect(verifyToken(missingExp)).rejects.toThrow(
+			"missing required expiration (exp)",
+		);
+
+		const futureNbf = await signHs256(
+			{ alg: "HS256" },
+			{
+				sub: "alice",
+				exp: now + 600,
+				nbf: now + 120,
+				iss: process.env.AUTH_ISSUER,
+				aud: "nogoo9-ui",
+			},
+			"super-secret-hmac-key",
+		);
+		await expect(verifyToken(futureNbf)).rejects.toThrow(
+			"Token is not yet valid (nbf)",
+		);
+
+		const wrongIss = await signHs256(
+			{ alg: "HS256" },
+			{
+				sub: "alice",
+				exp: now + 600,
+				iss: "https://evil.example.com",
+				aud: "nogoo9-ui",
+			},
+			"super-secret-hmac-key",
+		);
+		await expect(verifyToken(wrongIss)).rejects.toThrow(
+			"does not match expected issuer",
+		);
+
+		const validWithinSkew = await signHs256(
+			{ alg: "HS256" },
+			{
+				sub: "alice",
+				exp: now + 600,
+				nbf: now + 10,
+				iss: process.env.AUTH_ISSUER,
+				aud: "nogoo9-ui",
+			},
+			"super-secret-hmac-key",
+		);
+		const verified = await verifyToken(validWithinSkew);
+		expect(verified.sub).toBe("alice");
+	});
+
+	test("RFC 7662 introspection requires active === true and ignores active !== true", async () => {
+		const origFetch = globalThis.fetch;
+		process.env.INTROSPECTION_ENDPOINT = "https://idp.example.com/introspect";
+		try {
+			globalThis.fetch = (async () =>
+				new Response(JSON.stringify({ sub: "alice" }), { status: 200 })) as any;
+			await expect(verifyToken("opaque-tok")).rejects.toThrow(
+				"Token is not active",
+			);
+
+			globalThis.fetch = (async () =>
+				new Response(JSON.stringify({ active: "true", sub: "alice" }), {
+					status: 200,
+				})) as any;
+			await expect(verifyToken("opaque-tok")).rejects.toThrow(
+				"Token is not active",
+			);
+
+			globalThis.fetch = (async () =>
+				new Response(JSON.stringify({ active: true, sub: "alice" }), {
+					status: 200,
+				})) as any;
+			const ok = await verifyToken("opaque-tok");
+			expect(ok.sub).toBe("alice");
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	test("JWKS rate-limits unknown kid refresh calls and checks kty/alg compatibility", async () => {
+		const origFetch = globalThis.fetch;
+		let fetchCount = 0;
+		const keyPair = await crypto.subtle.generateKey(
+			{
+				name: "RSASSA-PKCS1-v1_5",
+				modulusLength: 2048,
+				publicExponent: new Uint8Array([1, 0, 1]),
+				hash: { name: "SHA-256" },
+			},
+			true,
+			["sign", "verify"],
+		);
+		const jwk = (await crypto.subtle.exportKey(
+			"jwk",
+			keyPair.publicKey,
+		)) as any;
+		jwk.kid = "kid-1";
+		jwk.alg = "RS256";
+
+		const now = Math.floor(Date.now() / 1000);
+		const signRs = async (kid: string | undefined) => {
+			const header = kid ? { alg: "RS256", kid } : { alg: "RS256" };
+			const h = Buffer.from(JSON.stringify(header)).toString("base64url");
+			const p = Buffer.from(
+				JSON.stringify({ sub: "alice", exp: now + 300 }),
+			).toString("base64url");
+			const sig = await crypto.subtle.sign(
+				"RSASSA-PKCS1-v1_5",
+				keyPair.privateKey,
+				new TextEncoder().encode(`${h}.${p}`),
+			);
+			return `${h}.${p}.${Buffer.from(sig).toString("base64url")}`;
+		};
+
+		process.env.JWKS_URI = "https://idp.example.com/jwks";
+		try {
+			globalThis.fetch = (async () => {
+				fetchCount++;
+				return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
+			}) as any;
+
+			expect((await verifyToken(await signRs("kid-1"))).sub).toBe("alice");
+			expect(fetchCount).toBe(1);
+
+			// First unknown kid triggers a force refresh; second immediately hits 10s cooldown
+			await expect(verifyToken(await signRs("unknown-1"))).rejects.toThrow(
+				"No key found in JWKS for kid: unknown-1",
+			);
+			expect(fetchCount).toBe(2);
+
+			await expect(verifyToken(await signRs("unknown-2"))).rejects.toThrow(
+				"No key found in JWKS for kid: unknown-2",
+			);
+			expect(fetchCount).toBe(2);
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	test("extractAdminRole splits whitespace/comma strings and isAdminUser/verifyAccessOrThrow propagate InvalidUserIdentityError", () => {
+		expect(
+			extractAdminRole({ roles: "viewer, admin user" }, "$.roles", "admin"),
+		).toBe(true);
+		expect(
+			extractAdminRole({ custom_roles: "admin" }, "$.custom_roles", "admin"),
+		).toBe(true);
+
+		process.env.AUTH_ADMIN_USERS = "admin-1";
+		const badPayload = {
+			sub: "bad@email.com",
+			scope: "nogoo9:admin",
+			realm_access: { roles: ["admin"] },
+		};
+		expect(() => verifyAccessOrThrow(badPayload, "admin")).toThrow(
+			InvalidUserIdentityError,
+		);
+		expect(() => isAdminUser(badPayload)).toThrow(InvalidUserIdentityError);
 	});
 });

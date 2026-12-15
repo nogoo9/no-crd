@@ -25,7 +25,12 @@ jobs:
 
       - name: Run actionlint
         run: |
-          bash <(curl -sL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          curl -fsSLO "https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_checksums.txt"
+          grep "actionlint_1.7.7_linux_amd64.tar.gz" actionlint_1.7.7_checksums.txt | sha256sum -c -
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  actionlint_1.7.7_linux_amd64.tar.gz" | sha256sum -c -
+          tar -xzf actionlint_1.7.7_linux_amd64.tar.gz actionlint
+          rm -f actionlint_1.7.7_linux_amd64.tar.gz actionlint_1.7.7_checksums.txt
           ./actionlint -color
         shell: bash
 
@@ -39,7 +44,7 @@ jobs:
           persist-credentials: false
 
       - name: Install zizmor
-        run: pipx install zizmor
+        run: pipx install zizmor==1.5.2
 
       - name: Run zizmor
         run: zizmor .

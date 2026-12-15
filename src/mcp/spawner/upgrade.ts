@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
 import { Observable } from "@kubernetes/client-node";
 import { getLogger } from "@logtape/logtape";
+import { toDns1123Label, WORKSPACE_ID_REGEX } from "~/auth/index.js";
 import { ANNOTATION_KEYS } from "~/config/index.js";
 import {
 	applySpawnerAnnotations,
@@ -23,6 +25,11 @@ export async function upgradeWorkspaceInner(
 	userSub: string,
 	isAdmin: boolean,
 ): Promise<{ podName: string }> {
+	if (!WORKSPACE_ID_REGEX.test(id)) {
+		throw new Error(
+			`Invalid workspace ID "${id}". Must match ^[a-zA-Z0-9_-]{1,63}$.`,
+		);
+	}
 	// Find the old workspace pod
 	let labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${id}`;
 	if (!isAdmin) {
@@ -245,10 +252,12 @@ export async function upgradeWorkspaceInner(
 	const hasPvc =
 		oldPodSpec.volumes?.some((v) => v.persistentVolumeClaim) ?? false;
 
-	// Generate a unique pod name for the upgraded pod to support concurrent run
-	const suffix = `-up-${Math.random().toString(36).substring(2, 7)}`;
-	const basePodName = `ws-${oldPodOwner.replace(/[^a-z0-9-]/gi, "").slice(0, 10)}-${id}`;
-	const newPodName = basePodName.slice(0, 63 - suffix.length) + suffix;
+	// Generate a unique DNS-1123 compliant pod name for the upgraded pod
+	const suffix = `-up-${randomBytes(3).toString("hex")}`;
+	const basePrefix = toDns1123Label(`ws-${oldPodOwner.slice(0, 10)}-${id}`)
+		.slice(0, 63 - suffix.length)
+		.replace(/-+$/, "");
+	const newPodName = toDns1123Label(`${basePrefix || "ws"}${suffix}`);
 
 	logger.info(
 		"Upgrading workspace {workspaceId}: hasPvc={hasPvc}, oldPod={oldPodName}, newPod={newPodName}",

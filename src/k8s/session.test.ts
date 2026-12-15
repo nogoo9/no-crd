@@ -1,12 +1,24 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { createHmac } from "node:crypto";
+import {
+	extractUserIdentity,
+	extractUserRoles,
+	extractUserScopes,
+	InvalidUserIdentityError,
+	SESSION_CLAIMS_SYMBOL,
+} from "~/auth/index.js";
 import {
 	_resetSessionKeyForTesting,
 	createSessionCookie,
 	decryptRefreshToken,
 	encryptRefreshToken,
 	extractSessionCookieUserSub,
+	getActiveSiblingPodIps,
+	getSessionKeySource,
 	reconstructSessionPayload,
 	resolveSessionSecret,
+	resolveSessionSecretFromEnvOrStore,
+	resolveSessionSecretWithPeers,
 	type SessionPayload,
 	setJsonPathValue,
 	verifySessionCookie,
@@ -56,11 +68,19 @@ describe("createSessionCookie", () => {
 		expect(payload?.roles).toEqual(["reader", "writer"]);
 	});
 
-	test("handles missing sub gracefully", () => {
-		const jwt = {};
-		const cookie = createSessionCookie(jwt, TEST_SECRET, 1800);
-		const payload = verifySessionCookie(cookie, TEST_SECRET);
-		expect(payload?.sub).toBe("");
+	test("throws when sub is missing and throws InvalidUserIdentityError when sub is unsafe", () => {
+		expect(() => createSessionCookie({}, TEST_SECRET, 1800)).toThrow(
+			/Identity claim not found in token/,
+		);
+		expect(() =>
+			createSessionCookie({ sub: "alice@corp.com" }, TEST_SECRET, 1800),
+		).toThrow(InvalidUserIdentityError);
+		expect(() =>
+			createSessionCookie({ sub: "auth0|123" }, TEST_SECRET, 1800),
+		).toThrow(InvalidUserIdentityError);
+		expect(() =>
+			createSessionCookie({ sub: "a".repeat(64) }, TEST_SECRET, 1800),
+		).toThrow(InvalidUserIdentityError);
 	});
 
 	test("handles missing roles gracefully", () => {
@@ -68,18 +88,85 @@ describe("createSessionCookie", () => {
 		const cookie = createSessionCookie(jwt, TEST_SECRET, 1800);
 		const payload = verifySessionCookie(cookie, TEST_SECRET);
 		expect(payload?.roles).toEqual([]);
+		expect(payload?.scopes).toEqual([]);
+	});
+
+	test("extracts scopes via custom scopeJsonPath and round-trips", () => {
+		const jwt = {
+			sub: "user-scopes",
+			permissions: ["mcp:read", "mcp:write"],
+		};
+		const cookie = createSessionCookie(
+			jwt,
+			TEST_SECRET,
+			1800,
+			"$.sub",
+			"$.roles",
+			"$.permissions",
+		);
+		const payload = verifySessionCookie(cookie, TEST_SECRET);
+		expect(payload?.scopes).toEqual(["mcp:read", "mcp:write"]);
 	});
 });
 
 describe("verifySessionCookie", () => {
 	test("verifies a valid cookie", () => {
-		const jwt = { sub: "user-1", realm_access: { roles: ["viewer"] } };
+		const jwt = {
+			sub: "user-1",
+			realm_access: { roles: ["viewer"] },
+			scope: "openid mcp:read",
+		};
 		const cookie = createSessionCookie(jwt, TEST_SECRET, 1800);
 
 		const payload = verifySessionCookie(cookie, TEST_SECRET);
 		expect(payload).not.toBeNull();
 		expect(payload!.sub).toBe("user-1");
 		expect(payload!.roles).toEqual(["viewer"]);
+		expect(payload!.scopes).toEqual(["openid", "mcp:read"]);
+	});
+
+	test("rejects legacy cookies without scopes array or invalid sub/exp", () => {
+		const signPayload = (obj: Record<string, unknown>) => {
+			const encoded = Buffer.from(JSON.stringify(obj)).toString("base64url");
+			const sig = createHmac("sha256", TEST_SECRET)
+				.update(encoded)
+				.digest("base64url");
+			return `${encoded}.${sig}`;
+		};
+		const future = Math.floor(Date.now() / 1000) + 600;
+
+		expect(
+			verifySessionCookie(
+				signPayload({ sub: "user-1", roles: [], iat: 1, exp: future }),
+				TEST_SECRET,
+			),
+		).toBeNull();
+
+		expect(
+			verifySessionCookie(
+				signPayload({
+					sub: "alice@corp.com",
+					roles: [],
+					scopes: [],
+					iat: 1,
+					exp: future,
+				}),
+				TEST_SECRET,
+			),
+		).toBeNull();
+
+		expect(
+			verifySessionCookie(
+				signPayload({
+					sub: "user-1",
+					roles: [],
+					scopes: [],
+					iat: 1,
+					exp: "9999999999",
+				}),
+				TEST_SECRET,
+			),
+		).toBeNull();
 	});
 
 	test("returns null for tampered payload", () => {
@@ -158,32 +245,51 @@ describe("resolveSessionSecret", () => {
 
 	test("resolves from PROXY_SESSION_SECRET env var", async () => {
 		process.env.PROXY_SESSION_SECRET = "my-session-secret";
-		const key = await resolveSessionSecret(null, "default");
+		expect(getSessionKeySource()).toBeNull();
+		const key = await resolveSessionSecret(null, "nogoo9");
 		expect(key).toBe("my-session-secret");
+		expect(getSessionKeySource()).toBe("env");
 	});
 
 	test("resolves from JWT_SECRET env var", async () => {
 		process.env.JWT_SECRET = "my-jwt-secret";
-		const key = await resolveSessionSecret(null, "default");
+		const key = await resolveSessionSecret(null, "nogoo9");
 		expect(key).toBe("my-jwt-secret");
+		expect(getSessionKeySource()).toBe("env");
 	});
 
 	test("prefers PROXY_SESSION_SECRET over JWT_SECRET", async () => {
 		process.env.PROXY_SESSION_SECRET = "session-key";
 		process.env.JWT_SECRET = "jwt-key";
-		const key = await resolveSessionSecret(null, "default");
+		const key = await resolveSessionSecret(null, "nogoo9");
 		expect(key).toBe("session-key");
+		expect(getSessionKeySource()).toBe("env");
 	});
 
 	test("generates random key when no env vars and no k8s API", async () => {
-		const key = await resolveSessionSecret(null, "default");
+		const key = await resolveSessionSecret(null, "nogoo9");
 		expect(key.length).toBe(64); // 32 random bytes → 64 hex chars
+		expect(getSessionKeySource()).toBe("memory");
 	});
 
 	test("caches key across calls", async () => {
-		const key1 = await resolveSessionSecret(null, "default");
-		const key2 = await resolveSessionSecret(null, "default");
+		const key1 = await resolveSessionSecret(null, "nogoo9");
+		const key2 = await resolveSessionSecret(null, "nogoo9");
 		expect(key1).toBe(key2);
+	});
+
+	test("resolveSessionSecretFromEnvOrStore resolves k8s Secret and sets source to secret", async () => {
+		const coreApiMock = {
+			readNamespacedSecret: async () => ({
+				data: {
+					key: Buffer.from("k8s-secret-key").toString("base64"),
+				},
+			}),
+		} as any;
+
+		const key = await resolveSessionSecretFromEnvOrStore(coreApiMock, "nogoo9");
+		expect(key).toBe("k8s-secret-key");
+		expect(getSessionKeySource()).toBe("secret");
 	});
 
 	describe("peer discovery logic", () => {
@@ -370,10 +476,183 @@ describe("resolveSessionSecret", () => {
 				throw new Error("Timeout / Network error");
 			};
 
-			const key = await resolveSessionSecret(coreApiMock, "default");
+			const key = await resolveSessionSecret(coreApiMock, "nogoo9");
 			expect(key).toBeTruthy();
 			expect(key.length).toBe(64);
+			expect(getSessionKeySource()).toBe("memory");
 		});
+
+		test("peer discovery excludes workspace pods and invokes onKeyReady on both leader and follower", async () => {
+			process.env.HOSTNAME = "pod-2";
+			const coreApiMock = {
+				listNamespacedPod: async () => ({
+					items: [
+						{
+							metadata: {
+								name: "ws-oldest",
+								creationTimestamp: "2026-06-12T11:00:00Z",
+								labels: { "nogoo9/type": "workspace" },
+							},
+							status: { phase: "Running", podIP: "10.0.0.99" },
+						},
+						{
+							metadata: {
+								name: "spawner-ws",
+								creationTimestamp: "2026-06-12T11:05:00Z",
+								labels: { "nogoo9/managed-by": "nogoo9-spawner" },
+							},
+							status: { phase: "Running", podIP: "10.0.0.98" },
+						},
+						{
+							metadata: {
+								name: "pod-1",
+								creationTimestamp: "2026-06-12T12:00:00Z",
+							},
+							status: { phase: "Running", podIP: "10.0.0.1" },
+						},
+						{
+							metadata: {
+								name: "pod-2",
+								creationTimestamp: "2026-06-12T12:00:05Z",
+							},
+							status: { phase: "Running", podIP: "10.0.0.2" },
+						},
+					],
+				}),
+			} as any;
+
+			const requestedUrls: string[] = [];
+			mockFetch = async (url: string) => {
+				requestedUrls.push(url);
+				if (url.includes("10.0.0.1")) {
+					return new Response(JSON.stringify({ key: "adopted-key" }));
+				}
+				return new Response(null, { status: 404 });
+			};
+
+			let followerReadyCount = 0;
+			const followerKey = await resolveSessionSecretWithPeers(
+				coreApiMock,
+				"nogoo9",
+				3001,
+				async () => {
+					followerReadyCount++;
+				},
+			);
+			expect(followerKey).toBe("adopted-key");
+			expect(followerReadyCount).toBe(1);
+			expect(requestedUrls).toEqual([
+				"http://10.0.0.1:3001/internal/session-key",
+			]);
+			expect(getSessionKeySource()).toBe("peer");
+
+			// Now test leader path invokes onKeyReady too
+			_resetSessionKeyForTesting();
+			process.env.HOSTNAME = "pod-1";
+			let leaderReadyCount = 0;
+			const leaderKey = await resolveSessionSecretWithPeers(
+				coreApiMock,
+				"nogoo9",
+				3001,
+				async () => {
+					leaderReadyCount++;
+				},
+			);
+			expect(leaderKey.length).toBe(64);
+			expect(leaderReadyCount).toBe(1);
+			expect(getSessionKeySource()).toBe("memory");
+		});
+	});
+});
+
+describe("getActiveSiblingPodIps", () => {
+	let nowSpy: ReturnType<typeof spyOn> | null = null;
+
+	beforeEach(() => {
+		_resetSessionKeyForTesting();
+	});
+
+	afterEach(() => {
+		nowSpy?.mockRestore();
+		nowSpy = null;
+		_resetSessionKeyForTesting();
+		delete process.env.HOSTNAME;
+	});
+
+	test("caches IPs for 15s, excludes workspace pods, and refreshes missed candidate after 2s cooldown", async () => {
+		let fakeNow = 1_000_000;
+		nowSpy = spyOn(Date, "now").mockImplementation(() => fakeNow);
+
+		let listCalls = 0;
+		const coreApiMock = {
+			listNamespacedPod: async () => {
+				listCalls++;
+				if (listCalls === 1) {
+					return {
+						items: [
+							{
+								metadata: { name: "ctrl-1", labels: { app: "nogoo9-mcp" } },
+								status: {
+									phase: "Running",
+									podIP: "10.0.0.10",
+									podIPs: [{ ip: "10.0.0.10" }, { ip: "10.0.0.11" }],
+								},
+							},
+							{
+								metadata: {
+									name: "ws-1",
+									labels: { app: "nogoo9-mcp", "nogoo9/type": "workspace" },
+								},
+								status: { phase: "Running", podIP: "10.0.0.99" },
+							},
+						],
+					};
+				}
+				return {
+					items: [
+						{
+							metadata: { name: "ctrl-1", labels: { app: "nogoo9-mcp" } },
+							status: { phase: "Running", podIP: "10.0.0.10" },
+						},
+						{
+							metadata: { name: "ctrl-2", labels: { app: "nogoo9-mcp" } },
+							status: { phase: "Running", podIP: "10.0.0.12" },
+						},
+					],
+				};
+			},
+		} as any;
+
+		const ips1 = await getActiveSiblingPodIps(coreApiMock, "nogoo9", {
+			candidateIp: "::ffff:10.0.0.10",
+		});
+		expect(ips1.has("10.0.0.10")).toBe(true);
+		expect(ips1.has("10.0.0.11")).toBe(true);
+		expect(ips1.has("10.0.0.99")).toBe(false);
+		expect(listCalls).toBe(1);
+
+		// Within 15s and candidate known -> cache hit
+		fakeNow += 1_000;
+		const ips2 = await getActiveSiblingPodIps(coreApiMock, "nogoo9", {
+			candidateIp: "10.0.0.10",
+		});
+		expect(ips2.has("10.0.0.10")).toBe(true);
+		expect(listCalls).toBe(1);
+
+		// Unknown candidate after 2s cooldown -> refreshes
+		fakeNow += 5_000;
+		const ips3 = await getActiveSiblingPodIps(coreApiMock, "nogoo9", {
+			candidateIp: "10.0.0.12",
+		});
+		expect(ips3.has("10.0.0.12")).toBe(true);
+		expect(listCalls).toBe(2);
+
+		// Another unknown candidate within 2s cooldown -> still cached
+		fakeNow += 500;
+		await getActiveSiblingPodIps(coreApiMock, "nogoo9", {
+			candidateIp: "10.0.0.13",
+		});
+		expect(listCalls).toBe(2);
 	});
 });
 
@@ -441,28 +720,67 @@ describe("setJsonPathValue", () => {
 		expect(obj.user.name).toBe("Alice");
 		expect(obj.user.id).toBe("user-789");
 	});
+
+	test("sets value at bracketed JSONPath", () => {
+		const obj: any = {};
+		setJsonPathValue(obj, "$['https://example.com/roles']", ["admin"]);
+		expect(obj["https://example.com/roles"]).toEqual(["admin"]);
+	});
+
+	test("rejects __proto__, constructor, and prototype segments", () => {
+		const obj: any = {};
+		setJsonPathValue(obj, "$.__proto__.polluted", "yes");
+		setJsonPathValue(obj, "$.constructor.prototype.polluted", "yes");
+		setJsonPathValue(obj, "$['prototype'].polluted", "yes");
+		expect(({} as any).polluted).toBeUndefined();
+		expect(Object.keys(obj)).toEqual([]);
+	});
 });
 
 describe("reconstructSessionPayload", () => {
-	test("reconstructs standard paths", () => {
-		const payload = reconstructSessionPayload("user-1", ["admin"]);
+	test("reconstructs standard paths and attaches SESSION_CLAIMS_SYMBOL", () => {
+		const payload = reconstructSessionPayload(
+			"user-1",
+			["admin"],
+			["mcp:read", "mcp:write"],
+		);
 		expect(payload.sub).toBe("user-1");
-		expect(payload.realm_access?.roles).toEqual(["admin"]);
+		expect((payload.realm_access as any)?.roles).toEqual(["admin"]);
+		expect(payload.scope).toBe("mcp:read mcp:write");
+		expect((payload as any)[SESSION_CLAIMS_SYMBOL]).toEqual({
+			sub: "user-1",
+			roles: ["admin"],
+			scopes: ["mcp:read", "mcp:write"],
+		});
 	});
 
-	test("reconstructs custom paths based on config", () => {
+	test("reconstructs custom bracketed paths based on config", () => {
 		const origSub = process.env.AUTH_SUB_JSONPATH;
 		const origRoles = process.env.AUTH_ROLES_JSONPATH;
+		const origScope = process.env.AUTH_SCOPE_JSONPATH;
 
 		try {
-			process.env.AUTH_SUB_JSONPATH = "$.user.id";
-			process.env.AUTH_ROLES_JSONPATH = "$.user.roles";
+			process.env.AUTH_SUB_JSONPATH = "$['https://example.com/sub']";
+			process.env.AUTH_ROLES_JSONPATH = "$['https://example.com/roles']";
+			process.env.AUTH_SCOPE_JSONPATH = "$['https://example.com/scope']";
 
-			const payload = reconstructSessionPayload("user-custom", ["custom-role"]);
-			expect(payload.sub).toBe("user-custom");
-			expect(payload.realm_access?.roles).toEqual(["custom-role"]);
-			expect(payload.user?.id).toBe("user-custom");
-			expect(payload.user?.roles).toEqual(["custom-role"]);
+			const payload = reconstructSessionPayload(
+				"user-custom",
+				["custom-role"],
+				["mcp:read"],
+			);
+			expect(payload["https://example.com/sub"]).toBe("user-custom");
+			expect(payload["https://example.com/roles"]).toEqual(["custom-role"]);
+			expect(payload["https://example.com/scope"]).toBe("mcp:read");
+			expect(extractUserIdentity(payload, "$['https://example.com/sub']")).toBe(
+				"user-custom",
+			);
+			expect(
+				extractUserRoles(payload, "$['https://example.com/roles']"),
+			).toEqual(["custom-role"]);
+			expect(
+				extractUserScopes(payload, "$['https://example.com/scope']"),
+			).toEqual(["mcp:read"]);
 		} finally {
 			if (origSub !== undefined) {
 				process.env.AUTH_SUB_JSONPATH = origSub;
@@ -473,6 +791,11 @@ describe("reconstructSessionPayload", () => {
 				process.env.AUTH_ROLES_JSONPATH = origRoles;
 			} else {
 				delete process.env.AUTH_ROLES_JSONPATH;
+			}
+			if (origScope !== undefined) {
+				process.env.AUTH_SCOPE_JSONPATH = origScope;
+			} else {
+				delete process.env.AUTH_SCOPE_JSONPATH;
 			}
 		}
 	});

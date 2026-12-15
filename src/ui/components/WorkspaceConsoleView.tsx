@@ -41,7 +41,6 @@ export function WorkspaceConsoleView({
 				arguments: {
 					id: workspaceId,
 					namespace,
-					jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 				},
 			});
 			if (res && !res.isError && res.structuredContent) {
@@ -58,7 +57,6 @@ export function WorkspaceConsoleView({
 				arguments: {
 					id: ws.id,
 					namespace,
-					jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 				},
 			});
 			if (evRes && !evRes.isError && evRes.structuredContent) {
@@ -79,7 +77,6 @@ export function WorkspaceConsoleView({
 					arguments: {
 						name: ws.podName,
 						namespace,
-						jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 					},
 				});
 				if (logRes && !logRes.isError && logRes.structuredContent) {

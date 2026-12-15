@@ -6,6 +6,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ANNOTATION_KEYS, config } from "~/config/index.js";
 import {
+	assertNoReservedPodLabels,
 	createPodFromArgs,
 	DEFAULT_NAMESPACE,
 	errorResult,
@@ -22,6 +23,15 @@ import {
 } from "~/k8s/index.js";
 
 const logger = getLogger(["nogoo9", "mcp-pods"]);
+
+function resolveActiveJwt(
+	jwtPayload: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	const store = requestContextStore.getStore();
+	return config.auth.enabled
+		? store?.jwtPayload
+		: jwtPayload || store?.jwtPayload;
+}
 
 export const ListPodsOutputSchema = z.object({
 	pods: z.array(
@@ -158,8 +168,7 @@ export function registerPodTools(
 			}) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
 				let isAdmin = false;
 				if (authEnabled) {
@@ -298,8 +307,7 @@ export function registerPodTools(
 			async ({ name, namespace, jwtPayload }) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
 				let isAdmin = false;
 				if (authEnabled) {
@@ -390,8 +398,7 @@ export function registerPodTools(
 			async ({ name, namespace, jwtPayload, ...specArgs }) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
 				if (authEnabled) {
 					if (!activeJwtPayload) {
@@ -419,6 +426,7 @@ export function registerPodTools(
 					},
 				);
 				try {
+					assertNoReservedPodLabels(specArgs.labels);
 					const finalSpecArgs = {
 						...specArgs,
 						labels: {
@@ -489,8 +497,7 @@ export function registerPodTools(
 			async ({ name, namespace, gracePeriodSeconds, jwtPayload }) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
 				let isAdmin = false;
 				if (authEnabled) {
@@ -598,8 +605,7 @@ export function registerPodTools(
 			async ({ name, namespace, patch, jwtPayload }) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
 				let isAdmin = false;
 				if (authEnabled) {
@@ -642,6 +648,13 @@ export function registerPodTools(
 					},
 				);
 				try {
+					assertNoReservedPodLabels(
+						(
+							patch as
+								| { metadata?: { labels?: Record<string, unknown> } }
+								| undefined
+						)?.metadata?.labels,
+					);
 					// Only fetch pod when access checks are needed
 					if (config.k8s.managedOnly || (authEnabled && !isAdmin)) {
 						const podForCheck = await k8sContext.coreApi.readNamespacedPod({
@@ -779,8 +792,7 @@ export function registerPodTools(
 			}) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
 				let isAdmin = false;
 				if (authEnabled) {
@@ -900,8 +912,7 @@ export function registerPodTools(
 			},
 			async ({ jwtPayload }) => {
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				if (authEnabled) {
 					if (!activeJwtPayload) {
 						return errorResult(
@@ -976,8 +987,7 @@ export function registerPodTools(
 			},
 			async ({ repository, jwtPayload }) => {
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				if (authEnabled) {
 					if (!activeJwtPayload) {
 						return errorResult(

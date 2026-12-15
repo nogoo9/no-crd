@@ -1,5 +1,6 @@
 export { applySpawnerAnnotations } from "./annotations.js";
 export {
+	_resetJwksCacheForTesting,
 	base64urlDecode,
 	decodeJwtPayload,
 	extractAdminRole,
@@ -58,6 +59,7 @@ export {
 	REQUIRED_PERMISSIONS,
 } from "./permissions.js";
 export {
+	assertNoReservedPodLabels,
 	createPodFromArgs,
 	parseWorkspaceApis,
 	podToSummary,
@@ -79,9 +81,14 @@ export {
 	decryptRefreshToken,
 	encryptRefreshToken,
 	extractSessionCookieUserSub,
+	getActiveSiblingPodIps,
 	getSessionKey,
+	getSessionKeySource,
 	reconstructSessionPayload,
 	resolveSessionSecret,
+	resolveSessionSecretFromEnvOrStore,
+	resolveSessionSecretWithPeers,
+	type SessionKeySource,
 	type SessionPayload,
 	verifySessionCookie,
 } from "./session.js";

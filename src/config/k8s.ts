@@ -24,7 +24,7 @@ export const k8sSchema = {
 		allowed: "String",
 		description: "Default Kubernetes namespace for operations.",
 		get value(): string {
-			return getEnv(this.env) ?? "default";
+			return getEnv(this.env) ?? this.defaultVal;
 		},
 	} satisfies SchemaItem<string>,
 

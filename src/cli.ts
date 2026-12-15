@@ -297,7 +297,7 @@ async function main(): Promise<void> {
 
 	console.error(`==> Starting MCP server via ${runtime}...`);
 	console.error(
-		`    Config: Host=${env.HOST ?? "0.0.0.0"}, Transport=${env.TRANSPORT ?? "http"}, Mode=${env.MODE ?? "cluster"}, Namespace=${env.NAMESPACE ?? "nogoo9"}, Port=${env.PORT ?? "3000"}, LogLevel=${env.LOG_LEVEL ?? "info"}${
+		`    Config: Host=${env.HOST ?? "0.0.0.0"}, Transport=${env.TRANSPORT ?? "http"}, Mode=${env.MODE ?? "cluster"}, Namespace=${env.NAMESPACE ?? "nogoo9"}, Port=${env.PORT ?? "3000"}, InternalPort=${env.INTERNAL_PORT ?? "3001"}, TrustProxy=${env.TRUST_PROXY ?? "false"}, LogLevel=${env.LOG_LEVEL ?? "info"}${
 			env.TLS_CERT ? ", HTTPS=enabled" : ""
 		}, CORSOrigin=${env.CORS_ALLOWED_ORIGIN ?? "*"}`,
 	);

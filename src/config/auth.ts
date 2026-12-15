@@ -1,5 +1,28 @@
+import { getLogger } from "@logtape/logtape";
 import { getEnv, parseConfig } from "./helpers.js";
 import type { SchemaItem } from "./types.js";
+
+const logger = getLogger(["nogoo9", "config", "auth"]);
+
+function parsePositiveIntEnv(
+	envKeys: string | string[],
+	defaultVal: number,
+	label: string,
+): number {
+	const val = getEnv(envKeys);
+	if (val === undefined || val === "") {
+		return defaultVal;
+	}
+	const parsed = Number(val);
+	if (!Number.isFinite(parsed) || parsed <= 0) {
+		logger.warn(
+			"Invalid positive numeric configuration for {label}: {val}. Falling back to default {defaultVal}.",
+			{ label, val, defaultVal },
+		);
+		return defaultVal;
+	}
+	return parsed;
+}
 
 export const authSchema = {
 	enabled: {
@@ -102,7 +125,7 @@ export const authSchema = {
 		description:
 			"Expected token audience. Falls back to `OAUTH_CLIENT_ID` if set.",
 		get value(): string | undefined {
-			return getEnv(this.env);
+			return getEnv(this.env) ?? getEnv("OAUTH_CLIENT_ID");
 		},
 	} satisfies SchemaItem<string | undefined>,
 
@@ -248,8 +271,11 @@ export const authSchema = {
 		description:
 			"Session cookie expiration lifetime in seconds (sliding window duration).",
 		get value(): number {
-			const val = getEnv(this.env);
-			return val ? Number(val) : this.defaultVal;
+			return parsePositiveIntEnv(
+				this.env,
+				this.defaultVal,
+				"PROXY_SESSION_TTL",
+			);
 		},
 	} satisfies SchemaItem<number>,
 
@@ -259,10 +285,13 @@ export const authSchema = {
 		defaultVal: 604800,
 		allowed: "Number",
 		description:
-			"Default Max-Age for the encrypted refresh token cookie (nocr_refresh). Overridden by the IdP's refresh_expires_in when available.",
+			"Upper-bound Max-Age cap in seconds for the encrypted refresh token cookie (nocr_refresh), clamped via min() against the IdP's refresh_expires_in when available.",
 		get value(): number {
-			const val = getEnv(this.env);
-			return val ? Number(val) : this.defaultVal;
+			return parsePositiveIntEnv(
+				this.env,
+				this.defaultVal,
+				"PROXY_REFRESH_COOKIE_TTL",
+			);
 		},
 	} satisfies SchemaItem<number>,
 
@@ -272,12 +301,36 @@ export const authSchema = {
 		defaultVal: 86400,
 		allowed: "Number",
 		description:
-			"Default Max-Age for the access token cookie (nocr_token). Overridden by the JWT exp claim when available.",
+			"Upper-bound Max-Age cap in seconds for the access token cookie (nocr_token), clamped via min() against the JWT exp remaining lifetime when available.",
 		get value(): number {
-			const val = getEnv(this.env);
-			return val ? Number(val) : this.defaultVal;
+			return parsePositiveIntEnv(
+				this.env,
+				this.defaultVal,
+				"PROXY_TOKEN_COOKIE_TTL",
+			);
 		},
 	} satisfies SchemaItem<number>,
+
+	cookieSecure: {
+		cli: "--auth-cookie-secure",
+		env: "AUTH_COOKIE_SECURE",
+		defaultVal: "auto" as "auto" | "true" | "false",
+		allowed: ["auto", "true", "false"],
+		description:
+			"Controls the Secure attribute on auth cookies (`auto`, `true`, or `false`).",
+		get value(): "auto" | "true" | "false" {
+			const raw = getEnv(this.env);
+			if (raw === undefined || raw === "") {
+				return this.defaultVal;
+			}
+			if (raw === "auto" || raw === "true" || raw === "false") {
+				return raw;
+			}
+			throw new Error(
+				`Invalid AUTH_COOKIE_SECURE value "${raw}". Expected "auto", "true", or "false".`,
+			);
+		},
+	} satisfies SchemaItem<"auto" | "true" | "false">,
 
 	sessionSecret: {
 		cli: "-",
@@ -328,10 +381,22 @@ export const authSchema = {
 
 	tokenUrl: {
 		cli: "-",
-		env: ["OAUTH_TOKEN_URL", "OAUTH_SERVER_TOKEN_URL"],
+		env: "OAUTH_TOKEN_URL",
 		defaultVal: undefined as string | undefined,
 		allowed: "URL string",
-		description: "Direct OAuth token exchange endpoint for the backend server.",
+		description: "Direct OAuth token exchange endpoint for the Web UI.",
+		get value(): string | undefined {
+			return getEnv(this.env);
+		},
+	} satisfies SchemaItem<string | undefined>,
+
+	serverTokenUrl: {
+		cli: "-",
+		env: ["OAUTH_SERVER_TOKEN_URL", "OAUTH_TOKEN_URL"],
+		defaultVal: undefined as string | undefined,
+		allowed: "URL string",
+		description:
+			"Direct OAuth token exchange endpoint for backend server-side refresh. Falls back to OAUTH_TOKEN_URL.",
 		get value(): string | undefined {
 			return getEnv(this.env);
 		},

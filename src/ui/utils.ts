@@ -1,6 +1,54 @@
-const oauthConfig =
-	(typeof window !== "undefined" && (window as any).__NOCR_OAUTH_CONFIG__) ||
-	{};
+const FORBIDDEN_PATH_SEGMENTS = new Set([
+	"__proto__",
+	"constructor",
+	"prototype",
+]);
+
+function getRuntimeOAuthConfig(): Record<string, any> {
+	return (
+		(typeof window !== "undefined" && (window as any).__NOCR_OAUTH_CONFIG__) ||
+		{}
+	);
+}
+
+function parseJsonPathSegments(path: string): string[] | null {
+	const trimmed = path.trim();
+	if (!trimmed.startsWith("$")) return null;
+	const body = trimmed.slice(1);
+	if (!body) return [];
+	const segments: string[] = [];
+	let i = 0;
+	while (i < body.length) {
+		const ch = body[i];
+		if (ch === ".") {
+			i++;
+			continue;
+		}
+		if (ch === "[") {
+			const closeIdx = body.indexOf("]", i + 1);
+			if (closeIdx === -1) return null;
+			let inner = body.slice(i + 1, closeIdx).trim();
+			if (
+				(inner.startsWith("'") && inner.endsWith("'") && inner.length >= 2) ||
+				(inner.startsWith('"') && inner.endsWith('"') && inner.length >= 2)
+			) {
+				inner = inner.slice(1, -1);
+			}
+			if (!inner) return null;
+			segments.push(inner);
+			i = closeIdx + 1;
+			continue;
+		}
+		let end = i;
+		while (end < body.length && body[end] !== "." && body[end] !== "[") {
+			end++;
+		}
+		const seg = body.slice(i, end).trim();
+		if (seg) segments.push(seg);
+		i = end;
+	}
+	return segments;
+}
 
 export function generateRandomString(length: number): string {
 	const charset =
@@ -48,34 +96,60 @@ export function decodeJwt(t: string): any {
 }
 
 export function getValueByJsonPath(obj: any, path: string): any {
-	if (!obj || !path) return undefined;
-	if (path.startsWith("$.")) {
-		const parts = path.substring(2).split(".");
-		let current = obj;
-		for (const part of parts) {
-			if (current === null || typeof current !== "object") return undefined;
-			current = current[part];
-		}
-		return current;
+	if (!obj || typeof obj !== "object" || !path) return undefined;
+	const segments = parseJsonPathSegments(path);
+	if (!segments) return undefined;
+	let current = obj;
+	for (const part of segments) {
+		if (FORBIDDEN_PATH_SEGMENTS.has(part)) return undefined;
+		if (current === null || typeof current !== "object") return undefined;
+		if (!Object.hasOwn(current, part)) return undefined;
+		current = current[part];
 	}
-	return undefined;
+	return current;
 }
 
 export function isSafeRedirectUri(uri: string | null): boolean {
 	if (!uri) return false;
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: explicitly block ASCII control characters in redirect URIs
+	if (/[\x00-\x1f\x7f\\]/.test(uri)) return false;
 	if (uri.startsWith("/") && !uri.startsWith("//")) return true;
 	try {
-		const url = new URL(uri, window.location.origin);
-		return url.origin === window.location.origin;
+		const origin =
+			typeof window !== "undefined"
+				? window.location.origin
+				: "http://localhost";
+		const url = new URL(uri, origin);
+		return url.origin === origin;
 	} catch (_) {
 		return false;
 	}
+}
+
+function splitRoleValues(val: unknown): string[] {
+	if (Array.isArray(val)) return val.map(String).filter(Boolean);
+	if (typeof val === "string") {
+		return val
+			.trim()
+			.split(/[\s,]+/)
+			.filter(Boolean);
+	}
+	return [];
+}
+
+function splitScopeValues(val: unknown): string[] {
+	if (Array.isArray(val)) return val.map(String).filter(Boolean);
+	if (typeof val === "string") {
+		return val.trim().split(/\s+/).filter(Boolean);
+	}
+	return [];
 }
 
 export function checkTemplateAccess(
 	tmpl: any,
 	activeToken: string,
 	isAdmin: boolean,
+	configOverride?: { rolesJsonPath?: string; scopeJsonPath?: string },
 ): { isAllowed: boolean; reason?: string } {
 	if (isAdmin) return { isAllowed: true };
 	const allowedRoles: string[] = tmpl.allowedRoles || [];
@@ -85,37 +159,23 @@ export function checkTemplateAccess(
 	}
 
 	const payload = activeToken ? decodeJwt(activeToken) : null;
+	const cfg = configOverride ?? getRuntimeOAuthConfig();
 
 	let userRoles: string[] = [];
 	if (payload) {
-		const rolesConfigPath = oauthConfig.rolesJsonPath;
-		if (rolesConfigPath) {
-			const val = getValueByJsonPath(payload, rolesConfigPath);
-			if (Array.isArray(val)) userRoles = val.map(String);
-			else if (typeof val === "string") userRoles = [val];
-		} else {
-			if (Array.isArray(payload.roles)) userRoles = payload.roles.map(String);
-			else if (
-				payload.realm_access?.roles &&
-				Array.isArray(payload.realm_access.roles)
-			) {
-				userRoles = payload.realm_access.roles.map(String);
-			}
+		const rolesConfigPath = cfg.rolesJsonPath || "$.realm_access.roles";
+		userRoles = splitRoleValues(getValueByJsonPath(payload, rolesConfigPath));
+		if (rolesConfigPath === "$.realm_access.roles" && userRoles.length === 0) {
+			userRoles = splitRoleValues(payload.roles);
 		}
 	}
 
 	let userScopes: string[] = [];
 	if (payload) {
-		const scopeConfigPath = oauthConfig.scopeJsonPath;
-		if (scopeConfigPath) {
-			const val = getValueByJsonPath(payload, scopeConfigPath);
-			if (Array.isArray(val)) userScopes = val.map(String);
-			else if (typeof val === "string") userScopes = val.split(/\s+/);
-		} else {
-			if (typeof payload.scope === "string")
-				userScopes = payload.scope.split(/\s+/);
-			else if (Array.isArray(payload.scp)) userScopes = payload.scp.map(String);
-			else if (typeof payload.scp === "string") userScopes = [payload.scp];
+		const scopeConfigPath = cfg.scopeJsonPath || "$.scope";
+		userScopes = splitScopeValues(getValueByJsonPath(payload, scopeConfigPath));
+		if (scopeConfigPath === "$.scope" && userScopes.length === 0) {
+			userScopes = splitScopeValues(payload.scp);
 		}
 	}
 

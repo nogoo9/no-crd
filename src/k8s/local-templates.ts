@@ -1,5 +1,13 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { basename, extname, join } from "node:path";
+import {
+	basename,
+	extname,
+	isAbsolute,
+	join,
+	relative,
+	resolve,
+	sep,
+} from "node:path";
 import { getLogger } from "@logtape/logtape";
 import { load as yamlLoad } from "js-yaml";
 import { ANNOTATION_KEYS, config } from "~/config/index.js";
@@ -146,11 +154,31 @@ export function readLocalTemplate(
 	dir: string,
 	name: string,
 ): LocalTemplate | null {
+	if (
+		!name ||
+		name.includes("/") ||
+		name.includes("\\") ||
+		name.includes("..") ||
+		name.includes("\0")
+	) {
+		return null;
+	}
+
+	const resolvedBaseDir = resolve(dir);
 	const candidates = [`${name}.yaml`, `${name}.yml`, `${name}.json`];
 
 	for (const filename of candidates) {
 		try {
-			const content = readFileSync(join(dir, filename), "utf-8");
+			const fullPath = resolve(resolvedBaseDir, filename);
+			const rel = relative(resolvedBaseDir, fullPath);
+			if (
+				!fullPath.startsWith(resolvedBaseDir + sep) ||
+				rel.startsWith("..") ||
+				isAbsolute(rel)
+			) {
+				return null;
+			}
+			const content = readFileSync(fullPath, "utf-8");
 			return parseTemplateContent(content, filename);
 		} catch {
 			// File doesn't exist or can't be read — try next candidate

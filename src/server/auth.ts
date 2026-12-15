@@ -1,19 +1,28 @@
 import { getLogger } from "@logtape/logtape";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { computeRefreshCookieTtl } from "~/auth/index.js";
-import { ANNOTATION_KEYS, config } from "~/config/index.js";
+import {
+	appendSetCookie,
+	computeRefreshCookieTtl,
+	extractUserIdentity,
+	extractUserRoles,
+	extractUserScopes,
+	formatClearCookie,
+	formatCookie,
+	InvalidUserIdentityError,
+	resolveCookieSecure,
+} from "~/auth/index.js";
+import { config } from "~/config/index.js";
 import {
 	createSessionCookie,
 	DEFAULT_NAMESPACE,
 	decryptRefreshToken,
 	encryptRefreshToken,
 	extractTokenFromCookie,
-	extractUserIdentity,
 	getSessionKey,
 	hasRequiredRole,
 	hasRequiredScope,
+	isAdminUser,
 	MODE,
-	parseWorkspaceApis,
 	reconstructSessionPayload,
 	requestContextStore,
 	resolveNamespace,
@@ -25,6 +34,7 @@ import {
 	getRequestHostAndProto,
 	setCorsHeaders,
 } from "./helpers.js";
+import { authorizeAndResolveWorkspaceProxy } from "./proxy-common.js";
 
 const logger = getLogger(["nogoo9", "auth"]);
 
@@ -33,7 +43,7 @@ let lastDiscoveryFetch = 0;
 const DISCOVERY_CACHE_TTL = 300000; // 5 minutes
 
 async function getTokenEndpoint(): Promise<string> {
-	const tokenUrl = config.auth.tokenUrl;
+	const tokenUrl = config.auth.serverTokenUrl;
 	if (tokenUrl) {
 		return tokenUrl;
 	}
@@ -176,7 +186,7 @@ async function executeTokenRefresh(
 	};
 }
 
-function sendErrorResponse(
+async function sendErrorResponse(
 	request: FastifyRequest,
 	reply: FastifyReply,
 	status: number,
@@ -184,20 +194,25 @@ function sendErrorResponse(
 	message: string,
 	basePrefix: string,
 ) {
+	(request as any)._authResponseSent = true;
 	const acceptHeader = request.headers.accept || "";
 	if (request.method === "GET" && acceptHeader.includes("text/html")) {
 		const redirectUrl = `${basePrefix || ""}/error.html?error=${encodeURIComponent(
 			error,
 		)}&message=${encodeURIComponent(message)}`;
-		return reply.redirect(redirectUrl);
+		reply.redirect(redirectUrl);
+		await reply;
+		return reply;
 	}
 
 	reply.status(status);
 	setCorsHeaders(reply);
-	return reply.send({
+	reply.send({
 		error,
 		message,
 	});
+	await reply;
+	return reply;
 }
 
 export function registerAuthHooks(
@@ -237,6 +252,7 @@ export function registerAuthHooks(
 
 		// Check nocr_sess session cookie before JWT verification
 		const sessKey = getSessionKey();
+		const secureCookie = resolveCookieSecure(request);
 		if (!token && sessKey) {
 			const sessCookie = extractTokenFromCookie(
 				request.headers.cookie,
@@ -248,6 +264,7 @@ export function registerAuthHooks(
 					jwtPayload = reconstructSessionPayload(
 						sessPayload.sub,
 						sessPayload.roles,
+						sessPayload.scopes,
 					);
 					(request as any).sessionAuthenticated = true;
 					logger.debug("Authenticated via session cookie for user {sub}", {
@@ -266,6 +283,20 @@ export function registerAuthHooks(
 				} catch (_) {}
 				jwtPayload = await verifyToken(token, expectedAudience);
 
+				// Validate user identity claim is K8s-label-safe before creating session cookies
+				try {
+					extractUserIdentity(jwtPayload, config.auth.subJsonPath);
+				} catch (idErr) {
+					if (idErr instanceof InvalidUserIdentityError) {
+						(request as any).invalidIdentityError = idErr;
+						(request as any).jwtPayload = undefined;
+						(request as any).token = token;
+						(request as any).authError = idErr;
+						return;
+					}
+					throw idErr;
+				}
+
 				// Mint root-scoped nocr_sess on successful JWT verification
 				if (jwtPayload && sessKey) {
 					const sessCookie = createSessionCookie(
@@ -274,10 +305,21 @@ export function registerAuthHooks(
 						config.auth.sessionTtlSeconds,
 						config.auth.subJsonPath,
 						config.auth.rolesJsonPath,
+						config.auth.scopeJsonPath,
 					);
-					reply.header(
-						"Set-Cookie",
-						`nocr_sess=${sessCookie}; Path=/; SameSite=Lax; HttpOnly; Max-Age=${config.auth.sessionTtlSeconds}`,
+					appendSetCookie(
+						reply,
+						formatCookie(
+							"nocr_sess",
+							sessCookie,
+							{
+								path: "/",
+								httpOnly: true,
+								sameSite: "Lax",
+								maxAge: config.auth.sessionTtlSeconds,
+							},
+							secureCookie,
+						),
 					);
 				}
 			} catch (err) {
@@ -289,7 +331,15 @@ export function registerAuthHooks(
 		}
 
 		// Try transparent token refresh using nocr_refresh cookie if not authenticated
-		if (!jwtPayload && config.auth.enabled && sessKey) {
+		// (skip explicit /_auth/refresh calls so ownership/mode checks run before cookie emission)
+		const reqPathOnly = (request.url || "").split("?")[0] || "";
+		const isExplicitRefreshRoute = reqPathOnly.endsWith("/_auth/refresh");
+		if (
+			!jwtPayload &&
+			!isExplicitRefreshRoute &&
+			config.auth.enabled &&
+			sessKey
+		) {
 			const refreshCookie = extractTokenFromCookie(
 				request.headers.cookie,
 				"nocr_refresh",
@@ -308,6 +358,19 @@ export function registerAuthHooks(
 							basePrefix,
 						);
 
+						try {
+							extractUserIdentity(result.jwtPayload, config.auth.subJsonPath);
+						} catch (idErr) {
+							if (idErr instanceof InvalidUserIdentityError) {
+								(request as any).invalidIdentityError = idErr;
+								(request as any).jwtPayload = undefined;
+								(request as any).token = undefined;
+								(request as any).authError = idErr;
+								return;
+							}
+							throw idErr;
+						}
+
 						jwtPayload = result.jwtPayload;
 						token = result.token;
 						authError = null;
@@ -323,10 +386,21 @@ export function registerAuthHooks(
 							config.auth.sessionTtlSeconds,
 							config.auth.subJsonPath,
 							config.auth.rolesJsonPath,
+							config.auth.scopeJsonPath,
 						);
-						reply.header(
-							"Set-Cookie",
-							`nocr_sess=${newSessCookie}; Path=/; SameSite=Lax; HttpOnly; Max-Age=${config.auth.sessionTtlSeconds}`,
+						appendSetCookie(
+							reply,
+							formatCookie(
+								"nocr_sess",
+								newSessCookie,
+								{
+									path: "/",
+									httpOnly: true,
+									sameSite: "Lax",
+									maxAge: config.auth.sessionTtlSeconds,
+								},
+								secureCookie,
+							),
 						);
 
 						// Rotate refresh token
@@ -335,9 +409,19 @@ export function registerAuthHooks(
 							sessKey,
 						);
 						const refreshTtl = computeRefreshCookieTtl(result.refreshExpiresIn);
-						reply.header(
-							"Set-Cookie",
-							`nocr_refresh=${encryptedNewRefresh}; Path=/; SameSite=Lax; HttpOnly; Max-Age=${refreshTtl}`,
+						appendSetCookie(
+							reply,
+							formatCookie(
+								"nocr_refresh",
+								encryptedNewRefresh,
+								{
+									path: "/",
+									httpOnly: true,
+									sameSite: "Lax",
+									maxAge: refreshTtl,
+								},
+								secureCookie,
+							),
 						);
 						reply.header("x-refreshed-token", token);
 					}
@@ -346,9 +430,9 @@ export function registerAuthHooks(
 						error: err instanceof Error ? err.message : String(err),
 					});
 					// Clear the stale refresh cookie to prevent repeated futile round-trips to the IdP
-					reply.header(
-						"Set-Cookie",
-						"nocr_refresh=; Path=/; SameSite=Lax; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+					appendSetCookie(
+						reply,
+						formatClearCookie("nocr_refresh", "/", secureCookie),
 					);
 				}
 			}
@@ -372,15 +456,32 @@ export function registerAuthHooks(
 			return;
 		}
 
+		const invalidIdentityError = (request as any).invalidIdentityError as
+			| InvalidUserIdentityError
+			| undefined;
+		if (invalidIdentityError) {
+			return await sendErrorResponse(
+				request,
+				reply,
+				403,
+				"Forbidden",
+				`${invalidIdentityError.message} Check AUTH_SUB_JSONPATH (currently: ${config.auth.subJsonPath}).`,
+				basePrefix,
+			);
+		}
+
 		const jwtPayload = (request as any).jwtPayload;
 		const authError = (request as any).authError;
 
 		if (!jwtPayload) {
 			const acceptHeader = request.headers.accept || "";
 			if (request.method === "GET" && acceptHeader.includes("text/html")) {
+				(request as any)._authResponseSent = true;
 				const currentUrl = request.url;
 				const loginUrl = `${basePrefix || ""}/?redirect_uri=${encodeURIComponent(currentUrl)}`;
-				return reply.redirect(loginUrl);
+				reply.redirect(loginUrl);
+				await reply;
+				return reply;
 			}
 
 			const { host, proto } = getRequestHostAndProto(request);
@@ -395,7 +496,7 @@ export function registerAuthHooks(
 			const message = authError
 				? `Unauthorized: ${authError.message}. Access token is missing, expired, or invalid.`
 				: "Unauthorized: Valid JWT token required. Please check your credentials/cookies.";
-			return sendErrorResponse(
+			return await sendErrorResponse(
 				request,
 				reply,
 				401,
@@ -411,22 +512,49 @@ export function registerAuthHooks(
 		reply: FastifyReply,
 	) => {
 		await requireAuth(request, reply);
-		if (reply.sent) return;
+		if (
+			(request as any)._authResponseSent ||
+			reply.sent ||
+			reply.raw.headersSent
+		) {
+			return reply;
+		}
 
 		if (config.auth.enabled) {
 			const jwtPayload = (request as any).jwtPayload;
+			try {
+				if (isAdminUser(jwtPayload)) {
+					return;
+				}
+			} catch (err) {
+				if (err instanceof InvalidUserIdentityError) {
+					return sendErrorResponse(
+						request,
+						reply,
+						403,
+						"Forbidden",
+						`${err.message} Check AUTH_SUB_JSONPATH (currently: ${config.auth.subJsonPath}).`,
+						basePrefix,
+					);
+				}
+				throw err;
+			}
+
 			const requiredScope = config.auth.requiredReadScope;
 			if (
 				requiredScope &&
 				!hasRequiredScope(jwtPayload, requiredScope, config.auth.scopeJsonPath)
 			) {
-				const presentScopes = jwtPayload.scope || jwtPayload.scp || "";
+				const presentScopes = extractUserScopes(
+					jwtPayload,
+					config.auth.scopeJsonPath,
+				);
 				return sendErrorResponse(
 					request,
 					reply,
 					403,
 					"Forbidden",
-					`Missing required scope: "${requiredScope}". The scopes present in your token are: "${presentScopes || "none"}". Scope check JSONPath configuration is "${config.auth.scopeJsonPath}".`,
+					`Missing required scope: "${requiredScope}". The scopes present in your token are: ${JSON.stringify(presentScopes)}. Scope check JSONPath configuration is "${config.auth.scopeJsonPath}".`,
 					basePrefix,
 				);
 			}
@@ -436,8 +564,10 @@ export function registerAuthHooks(
 				requiredRole &&
 				!hasRequiredRole(jwtPayload, requiredRole, config.auth.rolesJsonPath)
 			) {
-				const userRoles =
-					jwtPayload.realm_access?.roles || jwtPayload.roles || [];
+				const userRoles = extractUserRoles(
+					jwtPayload,
+					config.auth.rolesJsonPath,
+				);
 				return sendErrorResponse(
 					request,
 					reply,
@@ -455,10 +585,34 @@ export function registerAuthHooks(
 		reply: FastifyReply,
 	) => {
 		await requireAuth(request, reply);
-		if (reply.sent) return;
+		if (
+			(request as any)._authResponseSent ||
+			reply.sent ||
+			reply.raw.headersSent
+		) {
+			return reply;
+		}
 
 		if (config.auth.enabled) {
 			const jwtPayload = (request as any).jwtPayload;
+			try {
+				if (isAdminUser(jwtPayload)) {
+					return;
+				}
+			} catch (err) {
+				if (err instanceof InvalidUserIdentityError) {
+					return sendErrorResponse(
+						request,
+						reply,
+						403,
+						"Forbidden",
+						`${err.message} Check AUTH_SUB_JSONPATH (currently: ${config.auth.subJsonPath}).`,
+						basePrefix,
+					);
+				}
+				throw err;
+			}
+
 			const isRead =
 				request.method === "GET" ||
 				request.method === "HEAD" ||
@@ -471,13 +625,16 @@ export function registerAuthHooks(
 				requiredScope &&
 				!hasRequiredScope(jwtPayload, requiredScope, config.auth.scopeJsonPath)
 			) {
-				const presentScopes = jwtPayload.scope || jwtPayload.scp || "";
+				const presentScopes = extractUserScopes(
+					jwtPayload,
+					config.auth.scopeJsonPath,
+				);
 				return sendErrorResponse(
 					request,
 					reply,
 					403,
 					"Forbidden",
-					`Missing required scope: "${requiredScope}". The scopes present in your token are: "${presentScopes || "none"}". Scope check JSONPath configuration is "${config.auth.scopeJsonPath}".`,
+					`Missing required scope: "${requiredScope}". The scopes present in your token are: ${JSON.stringify(presentScopes)}. Scope check JSONPath configuration is "${config.auth.scopeJsonPath}".`,
 					basePrefix,
 				);
 			}
@@ -490,8 +647,10 @@ export function registerAuthHooks(
 				requiredRole &&
 				!hasRequiredRole(jwtPayload, requiredRole, config.auth.rolesJsonPath)
 			) {
-				const userRoles =
-					jwtPayload.realm_access?.roles || jwtPayload.roles || [];
+				const userRoles = extractUserRoles(
+					jwtPayload,
+					config.auth.rolesJsonPath,
+				);
 				return sendErrorResponse(
 					request,
 					reply,
@@ -509,300 +668,167 @@ export function registerAuthHooks(
 		reply: FastifyReply,
 	) => {
 		const { workspaceId } = request.params as { workspaceId: string };
-		if (!workspaceId) {
-			return sendErrorResponse(
-				request,
-				reply,
-				400,
-				"Bad Request",
-				"Workspace ID is required",
-				basePrefix,
-			);
-		}
-
-		const ns = resolveNamespace(undefined, MODE, DEFAULT_NAMESPACE);
-		const k8sCtx = deps.getK8sContext();
-		let pod: any;
 		try {
-			const res = await k8sCtx.coreApi.listNamespacedPod({
+			const ns = resolveNamespace(undefined, MODE, DEFAULT_NAMESPACE);
+			const k8sCtx = deps.getK8sContext();
+			const secureCookie = resolveCookieSecure(request);
+
+			const resolution = await authorizeAndResolveWorkspaceProxy({
+				k8sContext: k8sCtx,
 				namespace: ns,
-				labelSelector: `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${workspaceId}`,
-			});
-
-			if (res.items.length === 0) {
-				await requireRouteAuth(request, reply);
-				if (reply.sent) return;
-
-				return sendErrorResponse(
-					request,
-					reply,
-					404,
-					"Not Found",
-					`Workspace "${workspaceId}" not found in Kubernetes namespace "${ns}".`,
-					basePrefix,
-				);
-			}
-
-			// Sort pods by creationTimestamp descending (newest first)
-			const sortedPods = res.items.sort((a: any, b: any) => {
-				const timeA = new Date(a.metadata?.creationTimestamp || 0).getTime();
-				const timeB = new Date(b.metadata?.creationTimestamp || 0).getTime();
-				return timeB - timeA;
-			});
-
-			// Select the active routing pod: first running/ready pod, or default to newest
-			pod =
-				sortedPods.find(
-					(p: any) => p.status?.phase === "Running" && p.status?.podIP,
-				) || sortedPods[0];
-		} catch (err) {
-			logger.error("Failed to list pods in proxyPreHandler: {error}", {
-				error: err,
-			});
-			return sendErrorResponse(
-				request,
-				reply,
-				500,
-				"Internal Server Error",
-				"Failed to retrieve workspace status from cluster.",
+				workspaceId,
+				rawPath: request.url,
+				method: request.method,
+				jwtPayload: (request as any).jwtPayload,
+				rawToken: (request as any).token || null,
+				usedSessionCookie: Boolean((request as any).sessionAuthenticated),
 				basePrefix,
-			);
-		}
-
-		const annotations = pod.metadata?.annotations || {};
-		const authMode = annotations[ANNOTATION_KEYS.WORKSPACE_AUTH_MODE] || "";
-		const modes = authMode
-			.split(",")
-			.map((m: string) => m.trim().toLowerCase());
-		const isNoAuth = modes.includes("no-auth");
-
-		// Expose workspace annotations early for downstream access (e.g. headers injection)
-		(request as any).workspaceAnnotations = annotations;
-
-		// Force OIDC token retrieval if the workspace requires raw tokens and only session-cookie auth is present
-		const requireToken =
-			annotations[ANNOTATION_KEYS.WORKSPACE_AUTH_REQUIRE_TOKEN] === "true";
-		if (
-			config.auth.enabled &&
-			!isNoAuth &&
-			requireToken &&
-			!(request as any).token
-		) {
-			(request as any).jwtPayload = null;
-			(request as any).authError = new Error(
-				"This workspace strictly requires a valid OIDC access token, but only session authentication is present.",
-			);
-		}
-
-		// Match subpath to APIs early
-		const apis = parseWorkspaceApis(annotations);
-		let matchedApi: any = null;
-		const targetPortAnnotation = annotations["nogoo9/workspace-port"];
-		let port =
-			targetPortAnnotation || config.k8s.defaultWorkspacePort || "3000";
-		let rewrittenUrl: string | null = null;
-
-		const routePathIndex = request.url.indexOf(`/route/${workspaceId}`);
-		if (routePathIndex !== -1) {
-			const routePrefix = request.url.substring(
-				0,
-				routePathIndex + `/route/${workspaceId}`.length,
-			);
-			const subpath = request.url.substring(routePrefix.length) || "/";
-			const qIndex = subpath.indexOf("?");
-			const pathOnly = qIndex !== -1 ? subpath.substring(0, qIndex) : subpath;
-			const queryOnly = qIndex !== -1 ? subpath.substring(qIndex) : "";
-
-			// Sort by path length descending (most specific match wins)
-			const sortedApis = [...apis].sort(
-				(a, b) => b.path.length - a.path.length,
-			);
-			for (const api of sortedApis) {
-				const apiPathNoTrailingSlash = api.path.replace(/\/$/, "");
-				if (apiPathNoTrailingSlash !== "") {
-					const pathMatches =
-						pathOnly === apiPathNoTrailingSlash ||
-						pathOnly.startsWith(`${apiPathNoTrailingSlash}/`);
-
-					// Check method matches
-					const allowedMethods = api.method
-						? api.method.split(",").map((m) => m.trim().toUpperCase())
-						: [];
-					const methodMatches =
-						allowedMethods.length === 0 ||
-						allowedMethods.includes("*") ||
-						allowedMethods.includes(request.method);
-
-					if (pathMatches && methodMatches) {
-						matchedApi = api;
-						port = api.port;
-
-						const workspacePort = String(
-							targetPortAnnotation || config.k8s.defaultWorkspacePort || "3000",
+				invalidIdentityError: (request as any).invalidIdentityError,
+				authError: (request as any).authError,
+				attemptRefresh: async () => {
+					const sessKey = getSessionKey();
+					const refreshCookie = extractTokenFromCookie(
+						request.headers.cookie,
+						"nocr_refresh",
+					);
+					if (!sessKey || !refreshCookie) return null;
+					const decryptedRefresh = decryptRefreshToken(refreshCookie, sessKey);
+					if (!decryptedRefresh) return null;
+					try {
+						const result = await performTokenRefresh(
+							request,
+							decryptedRefresh,
+							sessKey,
+							basePrefix,
 						);
-						if (String(port) !== workspacePort) {
-							const cleanRest =
-								pathOnly.substring(apiPathNoTrailingSlash.length) || "/";
-							rewrittenUrl = routePrefix + cleanRest + queryOnly;
+						extractUserIdentity(result.jwtPayload, config.auth.subJsonPath);
+						return result;
+					} catch (err) {
+						if (err instanceof InvalidUserIdentityError) {
+							throw err;
 						}
-						break;
+						appendSetCookie(
+							reply,
+							formatClearCookie("nocr_refresh", "/", secureCookie),
+						);
+						return null;
 					}
-				}
-			}
-		}
+				},
+			});
 
-		if (!isNoAuth) {
-			await requireRouteAuth(request, reply);
-			if (reply.sent) return;
-
-			let userSub = "anonymous";
-			if (config.auth.enabled) {
-				try {
-					userSub = extractUserIdentity(
-						(request as any).jwtPayload,
-						config.auth.subJsonPath,
-					);
-				} catch (err) {
-					return sendErrorResponse(
-						request,
-						reply,
-						401,
-						"Unauthorized",
-						`Failed to extract user identity from JWT: ${err instanceof Error ? err.message : String(err)}. Check AUTH_SUB_JSONPATH setting (currently: ${config.auth.subJsonPath}).`,
-						basePrefix,
-					);
-				}
+			if (resolution.annotations) {
+				(request as any).workspaceAnnotations = resolution.annotations;
 			}
 
-			const podSub = pod.metadata?.labels?.["nogoo9/user-sub"];
-
-			if (config.auth.enabled) {
-				let allowed = false;
-				const visibility = matchedApi?.visibility ?? "private";
-
-				if (visibility === "internal") {
-					allowed = true;
-				} else if (visibility === "admin") {
-					const _isOwner = userSub === podSub;
-					let _hasAdminScope = false;
-					try {
-						const adminScope = config.auth.requiredAdminScope;
-						_hasAdminScope =
-							!adminScope ||
-							hasRequiredScope(
-								(request as any).jwtPayload,
-								adminScope,
-								config.auth.scopeJsonPath,
-							);
-					} catch (_) {}
-					let _hasAdminRole = false;
-					try {
-						const adminRole = config.auth.adminRole;
-						_hasAdminRole =
-							!adminRole ||
-							hasRequiredRole(
-								(request as any).jwtPayload,
-								adminRole,
-								config.auth.rolesJsonPath,
-							);
-					} catch (_) {}
-					allowed = _isOwner || (_hasAdminScope && _hasAdminRole);
-				} else if (visibility.startsWith("scope:")) {
-					const requiredScope = visibility.substring(6).trim();
-					allowed = hasRequiredScope(
-						(request as any).jwtPayload,
-						requiredScope,
-						config.auth.scopeJsonPath,
-						true,
-					);
-				} else if (visibility.startsWith("role:")) {
-					const requiredRole = visibility.substring(5).trim();
-					allowed = hasRequiredRole(
-						(request as any).jwtPayload,
-						requiredRole,
-						config.auth.rolesJsonPath,
-					);
-				} else if (visibility === "private") {
-					allowed = userSub === podSub;
-				} else {
-					const isOwner = userSub === podSub;
-					const subjects = visibility.split(",").map((s: string) => s.trim());
-					allowed = isOwner || subjects.includes(userSub);
-				}
-
-				if (!allowed) {
+			if (!resolution.ok) {
+				if (resolution.invalidIdentityError) {
 					return sendErrorResponse(
 						request,
 						reply,
 						403,
 						"Forbidden",
-						`Access Denied: Visibility mode is "${visibility}". Owner: "${podSub || "none"}", Caller: "${userSub}".`,
+						`${resolution.invalidIdentityError.message} Check AUTH_SUB_JSONPATH (currently: ${config.auth.subJsonPath}).`,
 						basePrefix,
 					);
 				}
-			}
-		}
 
-		try {
-			if (pod.status?.phase !== "Running") {
+				if (resolution.status === 401 && resolution.requireAuthRedirect) {
+					const acceptHeader = request.headers.accept || "";
+					if (request.method === "GET" && acceptHeader.includes("text/html")) {
+						(request as any)._authResponseSent = true;
+						const loginUrl = `${basePrefix || ""}/?redirect_uri=${encodeURIComponent(request.url)}`;
+						reply.redirect(loginUrl);
+						await reply;
+						return reply;
+					}
+					const { host, proto } = getRequestHostAndProto(request);
+					const metadataUrl = `${proto}://${host}${basePrefix}/.well-known/oauth-protected-resource`;
+					reply.header(
+						"WWW-Authenticate",
+						`Bearer resource_metadata="${metadataUrl}"`,
+					);
+					reply.header(
+						"Link",
+						`<${metadataUrl}>; rel="oauth-protected-resource"`,
+					);
+				}
+
 				return sendErrorResponse(
 					request,
 					reply,
-					503,
-					"Service Unavailable",
-					`Workspace is not running. Current pod phase is "${pod.status?.phase || "Unknown"}". Waiting for pod to start.`,
+					resolution.status,
+					resolution.error,
+					resolution.message,
 					basePrefix,
 				);
 			}
 
-			const podIP = pod.status?.podIP;
-			if (!podIP) {
-				return sendErrorResponse(
-					request,
-					reply,
-					503,
-					"Service Unavailable",
-					"Workspace IP address not assigned yet by Kubernetes cluster scheduler.",
-					basePrefix,
-				);
+			if (resolution.refreshed) {
+				const sessKey = getSessionKey();
+				(request as any).jwtPayload = resolution.jwtPayload;
+				(request as any).token = resolution.rawToken;
+				(request as any).authError = null;
+				(request as any).sessionAuthenticated = false;
+
+				if (sessKey && resolution.jwtPayload) {
+					const newSessCookie = createSessionCookie(
+						resolution.jwtPayload,
+						sessKey,
+						config.auth.sessionTtlSeconds,
+						config.auth.subJsonPath,
+						config.auth.rolesJsonPath,
+						config.auth.scopeJsonPath,
+					);
+					appendSetCookie(
+						reply,
+						formatCookie(
+							"nocr_sess",
+							newSessCookie,
+							{
+								path: "/",
+								httpOnly: true,
+								sameSite: "Lax",
+								maxAge: config.auth.sessionTtlSeconds,
+							},
+							secureCookie,
+						),
+					);
+					const encryptedNewRefresh = encryptRefreshToken(
+						resolution.refreshed.rotatedRefreshToken,
+						sessKey,
+					);
+					const refreshTtl = computeRefreshCookieTtl(
+						resolution.refreshed.refreshExpiresIn,
+					);
+					appendSetCookie(
+						reply,
+						formatCookie(
+							"nocr_refresh",
+							encryptedNewRefresh,
+							{
+								path: "/",
+								httpOnly: true,
+								sameSite: "Lax",
+								maxAge: refreshTtl,
+							},
+							secureCookie,
+						),
+					);
+				}
+				if (resolution.rawToken) {
+					reply.header("x-refreshed-token", resolution.rawToken);
+				}
 			}
 
-			if (rewrittenUrl && request.raw) {
-				request.raw.url = rewrittenUrl;
-				logger.debug(
-					"Matched API {apiName} (port {apiPort}) for workspace {workspaceId}. Rewrote request URL to {newUrl}",
-					{
-						apiName: matchedApi.name,
-						apiPort: port,
-						workspaceId,
-						newUrl: rewrittenUrl,
-					},
-				);
-			} else if (matchedApi) {
-				logger.debug(
-					"Matched API {apiName} (port {apiPort}) for workspace {workspaceId}. Port matches workspace port; preserving path prefix: {url}",
-					{
-						apiName: matchedApi.name,
-						apiPort: port,
-						workspaceId,
-						url: request.url,
-					},
-				);
+			if (resolution.rewrittenUrl && request.raw) {
+				request.raw.url = resolution.rewrittenUrl;
 			}
 
-			// Check if pod uses SUBFOLDER prefix (e.g. for KasmVNC / Obsidian GUI workspaces).
-			const envs = pod.spec?.containers?.[0]?.env || [];
-			const hasSubfolder = envs.some(
-				(e: any) => e.name === "SUBFOLDER" && e.value,
-			);
-			if (hasSubfolder && request.raw) {
-				request.raw.url = `/route/${workspaceId}${request.raw.url}`;
-			}
-
-			const upstreamUrl = `http://${podIP}:${port}`;
+			const upstreamUrl = `http://${resolution.podIP}:${resolution.port}`;
 			(request as any).tmpUpstream = upstreamUrl;
 			(request as any).workspaceId = workspaceId;
-			(request as any).workspaceAnnotations = pod.metadata?.annotations || {};
+			(request as any).workspaceAnnotations = resolution.annotations;
+			(request as any).isAdmin = resolution.isAdmin;
 
 			logger.info(
 				"Resolved workspace {workspaceId} upstream to {upstreamUrl}",
@@ -818,7 +844,7 @@ export function registerAuthHooks(
 				reply,
 				500,
 				"Internal Server Error",
-				`Failed to query or route to workspace: ${err instanceof Error ? err.message : String(err)}`,
+				"Internal Server Error",
 				basePrefix,
 			);
 		}

@@ -74,6 +74,10 @@ data:
           "firstName": "Read",
           "lastName": "User",
           "requiredActions": [],
+          "attributes": {
+            "custom_user_id": ["readuser"],
+            "profile_user_id": ["read-profile-1"]
+          },
           "credentials": [
             {
               "type": "password",
@@ -94,6 +98,10 @@ data:
           "firstName": "Write",
           "lastName": "User",
           "requiredActions": [],
+          "attributes": {
+            "custom_user_id": ["writeuser"],
+            "profile_user_id": ["write-profile-1"]
+          },
           "credentials": [
             {
               "type": "password",
@@ -115,6 +123,10 @@ data:
           "firstName": "Admin",
           "lastName": "User",
           "requiredActions": [],
+          "attributes": {
+            "custom_user_id": ["admin"],
+            "profile_user_id": ["admin-profile-1"]
+          },
           "credentials": [
             {
               "type": "password",
@@ -124,6 +136,80 @@ data:
           ],
           "realmRoles": [
             "nogoo9-admin",
+            "offline_access"
+          ]
+        },
+        {
+          "username": "upperuser",
+          "enabled": true,
+          "emailVerified": true,
+          "email": "upperuser@localhost",
+          "firstName": "Upper",
+          "lastName": "User",
+          "requiredActions": [],
+          "attributes": {
+            "custom_user_id": ["Test_User_Alpha"],
+            "profile_user_id": ["upper-profile-1"]
+          },
+          "credentials": [
+            {
+              "type": "password",
+              "value": "password",
+              "temporary": false
+            }
+          ],
+          "realmRoles": [
+            "mcp-reader",
+            "mcp-writer",
+            "offline_access"
+          ]
+        },
+        {
+          "username": "nesteduser",
+          "enabled": true,
+          "emailVerified": true,
+          "email": "nesteduser@localhost",
+          "firstName": "Nested",
+          "lastName": "User",
+          "requiredActions": [],
+          "attributes": {
+            "custom_user_id": ["nesteduser"],
+            "profile_user_id": ["nested-user-99"]
+          },
+          "credentials": [
+            {
+              "type": "password",
+              "value": "password",
+              "temporary": false
+            }
+          ],
+          "realmRoles": [
+            "mcp-reader",
+            "mcp-writer",
+            "offline_access"
+          ]
+        },
+        {
+          "username": "badsubuser",
+          "enabled": true,
+          "emailVerified": true,
+          "email": "badsubuser@localhost",
+          "firstName": "BadSub",
+          "lastName": "User",
+          "requiredActions": [],
+          "attributes": {
+            "custom_user_id": ["bad@user|id"],
+            "profile_user_id": ["bad@user|id"]
+          },
+          "credentials": [
+            {
+              "type": "password",
+              "value": "password",
+              "temporary": false
+            }
+          ],
+          "realmRoles": [
+            "mcp-reader",
             "offline_access"
           ]
         }
@@ -149,12 +235,12 @@ data:
           "defaultClientScopes": [
             "openid",
             "profile",
-            "email",
-            "mcp:read",
-            "mcp:write",
-            "nogoo9:admin"
+            "email"
           ],
           "optionalClientScopes": [
+            "mcp:read",
+            "mcp:write",
+            "nogoo9:admin",
             "offline_access"
           ],
           "attributes": {
@@ -187,13 +273,41 @@ data:
               }
             },
             {
-              "name": "sub mapper",
+              "name": "namespaced roles mapper",
               "protocol": "openid-connect",
-              "protocolMapper": "oidc-usermodel-property-mapper",
+              "protocolMapper": "oidc-usermodel-realm-role-mapper",
               "consentRequired": false,
               "config": {
-                "user.attribute": "username",
+                "multivalued": "true",
+                "userinfo.token.claim": "true",
+                "id.token.claim": "true",
+                "access.token.claim": "true",
+                "claim.name": "https://nogoo9/roles",
+                "jsonType.label": "String"
+              }
+            },
+            {
+              "name": "sub attribute mapper",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-usermodel-attribute-mapper",
+              "consentRequired": false,
+              "config": {
+                "user.attribute": "custom_user_id",
                 "claim.name": "custom_user_id",
+                "jsonType.label": "String",
+                "id.token.claim": "true",
+                "access.token.claim": "true",
+                "userinfo.token.claim": "true"
+              }
+            },
+            {
+              "name": "nested profile user_id mapper",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-usermodel-attribute-mapper",
+              "consentRequired": false,
+              "config": {
+                "user.attribute": "profile_user_id",
+                "claim.name": "profile.user_id",
                 "jsonType.label": "String",
                 "id.token.claim": "true",
                 "access.token.claim": "true",

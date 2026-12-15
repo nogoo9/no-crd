@@ -1,4 +1,5 @@
 import path from "node:path";
+import { getLogger } from "@logtape/logtape";
 import type { FastifyInstance } from "fastify";
 import { config } from "~/config/index.js";
 import {
@@ -8,6 +9,8 @@ import {
 	themeDisplayName,
 } from "~/server/helpers.js";
 import type { RouteDeps } from "./index.js";
+
+const logger = getLogger(["nogoo9", "routes", "themes"]);
 
 export function registerThemesRoutes(
 	api: FastifyInstance,
@@ -63,8 +66,9 @@ export function registerThemesRoutes(
 
 			return themes;
 		} catch (err) {
+			logger.error("Failed to list themes: {error}", { error: err });
 			reply.status(500);
-			return { error: err instanceof Error ? err.message : String(err) };
+			return { error: "Internal Server Error" };
 		}
 	};
 
@@ -124,8 +128,9 @@ export function registerThemesRoutes(
 			reply.status(404);
 			return reply.send("Theme not found");
 		} catch (err) {
+			logger.error("Failed to load theme {id}: {error}", { id, error: err });
 			reply.status(500);
-			return reply.send(err instanceof Error ? err.message : String(err));
+			return reply.send("Internal Server Error");
 		}
 	};
 

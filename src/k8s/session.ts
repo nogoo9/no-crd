@@ -3,9 +3,17 @@ import {
 	createDecipheriv,
 	createHmac,
 	randomBytes,
+	timingSafeEqual,
 } from "node:crypto";
 import type * as k8s from "@kubernetes/client-node";
 import { getLogger } from "@logtape/logtape";
+import {
+	extractUserIdentity,
+	extractUserRoles,
+	extractUserScopes,
+	SESSION_CLAIMS_SYMBOL,
+	validateK8sLabelSub,
+} from "~/auth/index.js";
 import { config } from "~/config/index.js";
 
 const logger = getLogger(["nogoo9", "session"]);
@@ -14,9 +22,27 @@ const logger = getLogger(["nogoo9", "session"]);
 const SESSION_SECRET_NAME = "nogoo9-session-key";
 /** Key within the Kubernetes Secret data holding the signing key. */
 const SESSION_SECRET_DATA_KEY = "key";
+/** Sibling pod IP allowlist cache TTL in milliseconds. */
+const SIBLING_POD_IP_TTL_MS = 15_000;
+/** Minimum interval between miss-triggered sibling pod IP cache refreshes. */
+const SIBLING_POD_IP_MISS_COOLDOWN_MS = 2_000;
+/** Forbidden object property keys to prevent prototype pollution. */
+const FORBIDDEN_PATH_SEGMENTS = new Set([
+	"__proto__",
+	"constructor",
+	"prototype",
+]);
+
+export type SessionKeySource = "env" | "secret" | "peer" | "memory" | null;
 
 /** In-memory cached session key, set after first successful resolution. */
 let cachedSessionKey = "";
+/** How the cached session key was obtained. */
+let cachedSessionKeySource: SessionKeySource = null;
+/** Cached sibling controller pod IPs (normalized without IPv4-mapped IPv6 prefix). */
+let cachedSiblingPodIps = new Set<string>();
+let siblingPodIpsCachedAt = 0;
+let siblingPodIpsLastMissRefreshAt = 0;
 
 /**
  * Minimal claims extracted from the original JWT, carried in the session cookie.
@@ -24,30 +50,79 @@ let cachedSessionKey = "";
 export interface SessionPayload {
 	sub: string;
 	roles: string[];
+	scopes: string[];
 	iat: number;
 	exp: number;
 }
 
 /**
- * Resolves the session signing key via a 5-step priority cascade:
- * 1. `PROXY_SESSION_SECRET` env var
- * 2. `JWT_SECRET` env var
- * 3. Best-effort k8s Secret (read/create with 409 retry)
- * 4. Peer discovery (query sibling pods' internal endpoint)
- * 5. In-memory random key
- *
- * The result is cached in-memory for the process lifetime.
- *
- * @param coreApi Kubernetes CoreV1Api client.
- * @param namespace Deployment namespace.
- * @param port Server port (for peer discovery).
- * @returns The resolved signing key.
+ * Returns how the current session key was resolved, or `null` if unresolved.
  */
-export async function resolveSessionSecret(
+export function getSessionKeySource(): SessionKeySource {
+	return cachedSessionKeySource;
+}
+
+/**
+ * Normalizes socket/pod IP addresses by stripping IPv4-mapped IPv6 prefixes.
+ */
+function normalizeIp(ip: string | undefined | null): string {
+	return (ip ?? "").trim().replace(/^::ffff:/i, "");
+}
+
+/**
+ * Returns `true` if a pod is a spawned user workspace pod rather than a controller replica.
+ */
+function isWorkspacePod(pod: k8s.V1Pod): boolean {
+	const labels = pod.metadata?.labels;
+	if (!labels) return false;
+	return (
+		labels["nogoo9/type"] === "workspace" ||
+		labels["nogoo9/managed-by"] === "nogoo9-spawner"
+	);
+}
+
+/**
+ * Resolves the label selector identifying peer controller replicas in the namespace.
+ */
+async function resolvePeerLabelSelector(
+	coreApi: k8s.CoreV1Api,
+	namespace: string,
+): Promise<string> {
+	const myPodName = process.env.HOSTNAME || "";
+	let labelSelector = "app=nogoo9-mcp";
+	if (myPodName) {
+		try {
+			const me = await coreApi.readNamespacedPod({
+				name: myPodName,
+				namespace,
+			});
+			const appLabel = me.metadata?.labels?.app;
+			if (appLabel) {
+				labelSelector = `app=${appLabel}`;
+				logger.info(
+					"Dynamic peer discovery: derived labelSelector '{selector}' from pod's own metadata",
+					{ selector: labelSelector },
+				);
+			}
+		} catch (err) {
+			logger.debug(
+				"Could not resolve own pod labels for peer selector: {error}. Falling back to default app=nogoo9-mcp",
+				{ error: err },
+			);
+		}
+	}
+	return labelSelector;
+}
+
+/**
+ * Resolves the session signing key from environment variables or Kubernetes Secret
+ * (Steps 1-3 of the resolution cascade). Returns `null` if peer discovery / random
+ * generation is required.
+ */
+export async function resolveSessionSecretFromEnvOrStore(
 	coreApi: k8s.CoreV1Api | null,
 	namespace: string,
-	port = 3000,
-): Promise<string> {
+): Promise<string | null> {
 	if (cachedSessionKey) return cachedSessionKey;
 
 	// Step 1 & 2: Environment variables (already read via config)
@@ -55,6 +130,7 @@ export async function resolveSessionSecret(
 	if (envSecret) {
 		logger.info("Session key resolved from environment variable");
 		cachedSessionKey = envSecret;
+		cachedSessionKeySource = "env";
 		return cachedSessionKey;
 	}
 
@@ -68,6 +144,7 @@ export async function resolveSessionSecret(
 			const encoded = existing.data?.[SESSION_SECRET_DATA_KEY];
 			if (encoded) {
 				cachedSessionKey = Buffer.from(encoded, "base64").toString("utf-8");
+				cachedSessionKeySource = "secret";
 				logger.info("Session key resolved from Kubernetes Secret");
 				return cachedSessionKey;
 			}
@@ -91,6 +168,7 @@ export async function resolveSessionSecret(
 						},
 					});
 					cachedSessionKey = newKey;
+					cachedSessionKeySource = "secret";
 					logger.info("Session key created in Kubernetes Secret '{name}'", {
 						name: SESSION_SECRET_NAME,
 					});
@@ -111,6 +189,7 @@ export async function resolveSessionSecret(
 								cachedSessionKey = Buffer.from(winnerKey, "base64").toString(
 									"utf-8",
 								);
+								cachedSessionKeySource = "secret";
 								logger.info(
 									"Session key resolved from Kubernetes Secret (409 retry)",
 								);
@@ -136,6 +215,23 @@ export async function resolveSessionSecret(
 		}
 	}
 
+	return null;
+}
+
+/**
+ * Resolves the session signing key via peer discovery or in-memory random generation
+ * (Steps 4-5 of the resolution cascade). Invokes `onKeyReady` whenever the key is
+ * finalized (both for leader generation and follower peer adoption) so the caller can
+ * bind the dedicated internal listener.
+ */
+export async function resolveSessionSecretWithPeers(
+	coreApi: k8s.CoreV1Api | null,
+	namespace: string,
+	internalPort = config.server.internalPort,
+	onKeyReady?: () => Promise<void>,
+): Promise<string> {
+	if (cachedSessionKey) return cachedSessionKey;
+
 	// Step 4: Peer discovery with deterministic leader election and retry polling
 	if (coreApi) {
 		try {
@@ -147,28 +243,7 @@ export async function resolveSessionSecret(
 				Number(process.env.PEER_DISCOVERY_DELAY_MS) ||
 				(process.env.NODE_ENV === "test" ? 5 : 500);
 
-			let labelSelector = "app=nogoo9-mcp";
-			if (myPodName) {
-				try {
-					const me = await coreApi.readNamespacedPod({
-						name: myPodName,
-						namespace,
-					});
-					const appLabel = me.metadata?.labels?.app;
-					if (appLabel) {
-						labelSelector = `app=${appLabel}`;
-						logger.info(
-							"Dynamic peer discovery: derived labelSelector '{selector}' from pod's own metadata",
-							{ selector: labelSelector },
-						);
-					}
-				} catch (err) {
-					logger.debug(
-						"Could not resolve own pod labels for peer selector: {error}. Falling back to default app=nogoo9-mcp",
-						{ error: err },
-					);
-				}
-			}
+			const labelSelector = await resolvePeerLabelSelector(coreApi, namespace);
 
 			for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 				const podList = await coreApi.listNamespacedPod({
@@ -181,7 +256,8 @@ export async function resolveSessionSecret(
 						p.metadata?.name &&
 						!p.metadata.deletionTimestamp &&
 						p.status?.phase !== "Failed" &&
-						p.status?.phase !== "Succeeded",
+						p.status?.phase !== "Succeeded" &&
+						!isWorkspacePod(p),
 				);
 
 				activePods.sort((a, b) => {
@@ -221,7 +297,7 @@ export async function resolveSessionSecret(
 					const peerName = peer.metadata?.name;
 					try {
 						const res = await fetch(
-							`http://${peerIP}:${port}/internal/session-key`,
+							`http://${peerIP}:${internalPort}/internal/session-key`,
 							{
 								headers: { "X-Nogoo9-Internal": namespace },
 								signal: AbortSignal.timeout(1000),
@@ -231,10 +307,14 @@ export async function resolveSessionSecret(
 							const data = (await res.json()) as { key?: string };
 							if (data.key) {
 								cachedSessionKey = data.key;
+								cachedSessionKeySource = "peer";
 								logger.info(
 									"Session key adopted from peer pod '{peer}' (attempt {attempt})",
 									{ peer: peerName, attempt },
 								);
+								if (onKeyReady) {
+									await onKeyReady();
+								}
 								return cachedSessionKey;
 							}
 						}
@@ -264,10 +344,97 @@ export async function resolveSessionSecret(
 
 	// Step 5: In-memory random key
 	cachedSessionKey = randomBytes(32).toString("hex");
+	cachedSessionKeySource = "memory";
 	logger.warn(
 		"Session key generated in-memory. Multi-replica deployments should set PROXY_SESSION_SECRET for consistent sessions.",
 	);
+	if (onKeyReady) {
+		await onKeyReady();
+	}
 	return cachedSessionKey;
+}
+
+/**
+ * Resolves the session signing key via a 5-step priority cascade:
+ * 1. `PROXY_SESSION_SECRET` env var
+ * 2. `JWT_SECRET` env var
+ * 3. Best-effort k8s Secret (read/create with 409 retry)
+ * 4. Peer discovery (query sibling pods' internal endpoint)
+ * 5. In-memory random key
+ *
+ * The result is cached in-memory for the process lifetime.
+ */
+export async function resolveSessionSecret(
+	coreApi: k8s.CoreV1Api | null,
+	namespace: string,
+	port = config.server.internalPort,
+): Promise<string> {
+	const fromStore = await resolveSessionSecretFromEnvOrStore(
+		coreApi,
+		namespace,
+	);
+	if (fromStore) return fromStore;
+	return resolveSessionSecretWithPeers(coreApi, namespace, port);
+}
+
+/**
+ * Returns the set of active sibling controller pod IPs in `namespace`, excluding
+ * workspace pods (`nogoo9/type=workspace` or `nogoo9/managed-by=nogoo9-spawner`).
+ * Caches results for 15 seconds with a 2-second miss-refresh cooldown.
+ */
+export async function getActiveSiblingPodIps(
+	coreApi: k8s.CoreV1Api,
+	namespace: string,
+	options?: { candidateIp?: string },
+): Promise<Set<string>> {
+	const candidateIp = normalizeIp(options?.candidateIp);
+	const now = Date.now();
+	const isFresh =
+		siblingPodIpsCachedAt > 0 &&
+		now - siblingPodIpsCachedAt < SIBLING_POD_IP_TTL_MS;
+
+	if (isFresh) {
+		if (
+			!candidateIp ||
+			cachedSiblingPodIps.has(candidateIp) ||
+			now - siblingPodIpsLastMissRefreshAt < SIBLING_POD_IP_MISS_COOLDOWN_MS
+		) {
+			return new Set(cachedSiblingPodIps);
+		}
+		siblingPodIpsLastMissRefreshAt = now;
+	}
+
+	const labelSelector = await resolvePeerLabelSelector(coreApi, namespace);
+	const podList = await coreApi.listNamespacedPod({
+		namespace,
+		labelSelector,
+	});
+
+	const nextIps = new Set<string>();
+	for (const pod of podList.items ?? []) {
+		if (
+			pod.metadata?.deletionTimestamp ||
+			pod.status?.phase === "Failed" ||
+			pod.status?.phase === "Succeeded" ||
+			isWorkspacePod(pod)
+		) {
+			continue;
+		}
+		const primary = normalizeIp(pod.status?.podIP);
+		if (primary) {
+			nextIps.add(primary);
+		}
+		for (const entry of pod.status?.podIPs ?? []) {
+			const extra = normalizeIp(entry.ip);
+			if (extra) {
+				nextIps.add(extra);
+			}
+		}
+	}
+
+	cachedSiblingPodIps = nextIps;
+	siblingPodIpsCachedAt = Date.now();
+	return new Set(cachedSiblingPodIps);
 }
 
 /**
@@ -278,6 +445,7 @@ export async function resolveSessionSecret(
  * @param ttlSeconds Cookie TTL in seconds.
  * @param subJsonPath JSONPath to extract `sub` from the JWT payload.
  * @param rolesJsonPath JSONPath to extract `roles` from the JWT payload.
+ * @param scopeJsonPath JSONPath to extract `scopes` from the JWT payload.
  * @returns Cookie value string: `base64url(json_payload).signature`.
  */
 export function createSessionCookie(
@@ -286,19 +454,18 @@ export function createSessionCookie(
 	ttlSeconds: number,
 	subJsonPath = "$.sub",
 	rolesJsonPath = "$.realm_access.roles",
+	scopeJsonPath = "$.scope",
 ): string {
 	const now = Math.floor(Date.now() / 1000);
 
-	// Extract sub — simple JSONPath support for common patterns
-	const sub = extractJsonPathValue(jwtPayload, subJsonPath, "") as string;
-
-	// Extract roles
-	const roles = (extractJsonPathValue(jwtPayload, rolesJsonPath, []) ??
-		[]) as string[];
+	const sub = validateK8sLabelSub(extractUserIdentity(jwtPayload, subJsonPath));
+	const roles = extractUserRoles(jwtPayload, rolesJsonPath);
+	const scopes = extractUserScopes(jwtPayload, scopeJsonPath);
 
 	const payload: SessionPayload = {
 		sub,
-		roles: Array.isArray(roles) ? roles : [],
+		roles,
+		scopes,
 		iat: now,
 		exp: now + ttlSeconds,
 	};
@@ -328,22 +495,41 @@ export function verifySessionCookie(
 	const payloadStr = cookie.slice(0, dotIndex);
 	const receivedSig = cookie.slice(dotIndex + 1);
 
-	// Verify HMAC
 	const expectedSig = createHmac("sha256", secret)
 		.update(payloadStr)
 		.digest("base64url");
 
-	if (receivedSig !== expectedSig) return null;
+	const receivedBuf = Buffer.from(receivedSig, "utf8");
+	const expectedBuf = Buffer.from(expectedSig, "utf8");
+	if (
+		receivedBuf.length !== expectedBuf.length ||
+		!timingSafeEqual(receivedBuf, expectedBuf)
+	) {
+		return null;
+	}
 
-	// Decode payload
 	try {
 		const payload = JSON.parse(
 			Buffer.from(payloadStr, "base64url").toString("utf-8"),
 		) as SessionPayload;
 
-		// Check expiry
+		if (!payload || typeof payload !== "object") return null;
+
 		const now = Math.floor(Date.now() / 1000);
-		if (payload.exp <= now) return null;
+		if (
+			typeof payload.exp !== "number" ||
+			!Number.isFinite(payload.exp) ||
+			payload.exp <= now
+		) {
+			return null;
+		}
+
+		if (typeof payload.sub !== "string") return null;
+		validateK8sLabelSub(payload.sub);
+
+		if (!Array.isArray(payload.roles) || !Array.isArray(payload.scopes)) {
+			return null;
+		}
 
 		return payload;
 	} catch {
@@ -375,53 +561,87 @@ export function getSessionKey(): string {
 }
 
 /**
- * Resets the cached session key. Used for testing only.
+ * Resets the cached session key and sibling IP cache. Used for testing only.
  * @internal
  */
 export function _resetSessionKeyForTesting(): void {
 	cachedSessionKey = "";
+	cachedSessionKeySource = null;
+	cachedSiblingPodIps = new Set();
+	siblingPodIpsCachedAt = 0;
+	siblingPodIpsLastMissRefreshAt = 0;
 }
 
 /**
- * Simple JSONPath value extractor for common patterns like `$.sub` or
- * `$.realm_access.roles`. Supports only dot-notation paths.
+ * Parses dot-notation and bracketed JSONPath property segments
+ * (e.g. `$.user.id`, `$['https://example.com/roles']`, `$.a["b.c"].d`).
  */
-function extractJsonPathValue(
-	obj: Record<string, unknown>,
-	path: string,
-	defaultValue: unknown,
-): unknown {
-	const cleaned = path.replace(/^\$\.?/, "");
-	if (!cleaned) return defaultValue;
+function parseJsonPathSegments(path: string): string[] {
+	const trimmed = path.trim();
+	const body = trimmed.startsWith("$") ? trimmed.slice(1) : trimmed;
+	const segments: string[] = [];
+	let i = 0;
 
-	const parts = cleaned.split(".");
-	let current: unknown = obj;
-	for (const part of parts) {
-		if (current == null || typeof current !== "object") return defaultValue;
-		current = (current as Record<string, unknown>)[part];
+	while (i < body.length) {
+		const ch = body[i];
+		if (ch === ".") {
+			i++;
+			continue;
+		}
+		if (ch === "[") {
+			const closeIdx = body.indexOf("]", i + 1);
+			if (closeIdx === -1) return [];
+			let inner = body.slice(i + 1, closeIdx).trim();
+			if (
+				(inner.startsWith("'") && inner.endsWith("'") && inner.length >= 2) ||
+				(inner.startsWith('"') && inner.endsWith('"') && inner.length >= 2)
+			) {
+				inner = inner.slice(1, -1);
+			}
+			if (inner) {
+				segments.push(inner);
+			}
+			i = closeIdx + 1;
+			continue;
+		}
+		let end = i;
+		while (end < body.length && body[end] !== "." && body[end] !== "[") {
+			end++;
+		}
+		const seg = body.slice(i, end).trim();
+		if (seg) {
+			segments.push(seg);
+		}
+		i = end;
 	}
-	return current ?? defaultValue;
+
+	return segments;
 }
 
 /**
- * Sets a value at a dot-separated JSONPath on an object.
+ * Sets a value at a dot-separated or bracketed JSONPath on an object while
+ * rejecting prototype-pollution segments (`__proto__`, `constructor`, `prototype`).
  */
 export function setJsonPathValue(
 	obj: Record<string, any>,
 	path: string,
 	value: any,
 ): void {
-	const cleaned = path.replace(/^\$\.?/, "");
-	if (!cleaned) return;
+	const parts = parseJsonPathSegments(path);
+	if (parts.length === 0) return;
+	if (parts.some((part) => FORBIDDEN_PATH_SEGMENTS.has(part))) return;
 
-	const parts = cleaned.split(".");
 	let current = obj;
 	for (let i = 0; i < parts.length; i++) {
 		const part = parts[i];
 		if (i === parts.length - 1) {
 			current[part] = value;
 		} else {
-			if (current[part] == null || typeof current[part] !== "object") {
+			if (
+				!Object.hasOwn(current, part) ||
+				current[part] == null ||
+				typeof current[part] !== "object"
+			) {
 				current[part] = {};
 			}
 			current = current[part];
@@ -430,16 +650,25 @@ export function setJsonPathValue(
 }
 
 /**
- * Reconstructs a dummy JWT payload from session cookie fields, populating
- * both standard paths and custom configured JSONPaths.
+ * Reconstructs a JWT-like claims object from verified session cookie fields,
+ * populating standard paths, custom configured JSONPaths, and the authoritative
+ * non-enumerable `[SESSION_CLAIMS_SYMBOL]` payload.
  */
-export function reconstructSessionPayload(sub: string, roles: string[]): any {
-	const payload: any = {};
+export function reconstructSessionPayload(
+	sub: string,
+	roles: string[],
+	scopes: string[] = [],
+): Record<string, unknown> {
+	const payload: Record<string, unknown> = {};
+	const scopeStr = scopes.join(" ");
+
 	setJsonPathValue(payload, "$.sub", sub);
 	setJsonPathValue(payload, "$.realm_access.roles", roles);
+	setJsonPathValue(payload, "$.scope", scopeStr);
 
 	const subPath = config.auth.subJsonPath;
 	const rolesPath = config.auth.rolesJsonPath;
+	const scopePath = config.auth.scopeJsonPath;
 
 	if (subPath !== "$.sub") {
 		setJsonPathValue(payload, subPath, sub);
@@ -447,6 +676,20 @@ export function reconstructSessionPayload(sub: string, roles: string[]): any {
 	if (rolesPath !== "$.realm_access.roles") {
 		setJsonPathValue(payload, rolesPath, roles);
 	}
+	if (scopePath !== "$.scope") {
+		setJsonPathValue(payload, scopePath, scopeStr);
+	}
+
+	Object.defineProperty(payload, SESSION_CLAIMS_SYMBOL, {
+		value: {
+			sub,
+			roles: [...roles],
+			scopes: [...scopes],
+		},
+		enumerable: false,
+		configurable: false,
+		writable: false,
+	});
 
 	return payload;
 }

@@ -6,6 +6,7 @@ import { ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ANNOTATION_KEYS, config } from "~/config/index.js";
 import {
+	assertNoReservedPodLabels,
 	createPodFromArgs,
 	DEFAULT_NAMESPACE,
 	DESCRIPTION_ANNOTATION,
@@ -38,6 +39,15 @@ import {
 import { WorkspaceApiSchema } from "~/mcp/spawner/index.js";
 
 const logger = getLogger(["nogoo9", "mcp-templates"]);
+
+function resolveActiveJwt(
+	jwtPayload: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	const store = requestContextStore.getStore();
+	return config.auth.enabled
+		? store?.jwtPayload
+		: jwtPayload || store?.jwtPayload;
+}
 
 const APP_URI = "ui://nogoo9/app";
 
@@ -376,8 +386,7 @@ export function registerTemplateResources(
 			async ({ namespace, jwtPayload }) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				if (authEnabled) {
 					if (!activeJwtPayload) {
 						return errorResult(
@@ -530,8 +539,7 @@ export function registerTemplateResources(
 			async ({ name, namespace, jwtPayload }) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				if (authEnabled) {
 					if (!activeJwtPayload) {
 						return errorResult(
@@ -738,8 +746,7 @@ export function registerTemplateResources(
 			}) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let userSub = "";
 				if (authEnabled) {
 					if (!activeJwtPayload) {
@@ -866,8 +873,7 @@ export function registerTemplateResources(
 			}) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 
 				if (findLocalTemplate(name)) {
 					return errorResult(
@@ -1005,8 +1011,7 @@ export function registerTemplateResources(
 			async ({ name, namespace, jwtPayload }) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 
 				if (findLocalTemplate(name)) {
 					return errorResult(
@@ -1167,8 +1172,7 @@ export function registerTemplateResources(
 			}) => {
 				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				if (authEnabled) {
 					if (!activeJwtPayload) {
 						return errorResult(
@@ -1192,6 +1196,9 @@ export function registerTemplateResources(
 					},
 				);
 				try {
+					assertNoReservedPodLabels(
+						topLevelOverrides?.labels as Record<string, unknown> | undefined,
+					);
 					const { ns: tmplNs, name: tmplName } = parseTemplateRef(
 						templateRef,
 						DEFAULT_NAMESPACE,
@@ -1225,14 +1232,19 @@ export function registerTemplateResources(
 					}
 
 					let templateUser = "guest";
-					if (activeJwtPayload) {
+					if (authEnabled) {
+						templateUser = extractUserIdentity(
+							activeJwtPayload,
+							config.auth.subJsonPath,
+						);
+					} else if (activeJwtPayload) {
 						try {
 							templateUser = extractUserIdentity(
 								activeJwtPayload,
 								config.auth.subJsonPath,
 							);
 						} catch (_) {
-							// fallback to guest
+							// fallback to guest when auth is disabled
 						}
 					}
 
@@ -1249,6 +1261,19 @@ export function registerTemplateResources(
 							merged.containers,
 							containerOverrides,
 						) as PodCreateArgs["containers"];
+					}
+					merged.labels = {
+						...(merged.labels || {}),
+						[ANNOTATION_KEYS.MANAGED_BY]: "nogoo9-spawner",
+						...(authEnabled
+							? { [ANNOTATION_KEYS.USER_SUB]: templateUser }
+							: {}),
+					};
+					if (authEnabled) {
+						merged.annotations = {
+							...(merged.annotations || {}),
+							[ANNOTATION_KEYS.USER_SUB]: templateUser,
+						};
 					}
 					const result = await createPodFromArgs(
 						k8sContext.coreApi,

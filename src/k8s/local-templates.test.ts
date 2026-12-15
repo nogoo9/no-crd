@@ -233,4 +233,31 @@ spec:
 		expect(tmpl).not.toBeNull();
 		expect(tmpl!.name).toBe("priority-yaml");
 	});
+
+	test("rejects path traversal, separators, and sibling-prefix directory bypasses", () => {
+		const siblingDir = `${TEST_DIR}-evil`;
+		mkdirSync(siblingDir, { recursive: true });
+		try {
+			writeFileSync(
+				join(siblingDir, "secret.yaml"),
+				`metadata:
+  name: secret
+spec:
+  containers:
+    - name: a
+      image: b
+`,
+			);
+			expect(
+				readLocalTemplate(TEST_DIR, "../__test_templates__-evil/secret"),
+			).toBeNull();
+			expect(
+				readLocalTemplate(TEST_DIR, "..\\__test_templates__-evil\\secret"),
+			).toBeNull();
+			expect(readLocalTemplate(TEST_DIR, "sub/workspace-terminal")).toBeNull();
+			expect(readLocalTemplate(TEST_DIR, "workspace..terminal")).toBeNull();
+		} finally {
+			rmSync(siblingDir, { recursive: true, force: true });
+		}
+	});
 });

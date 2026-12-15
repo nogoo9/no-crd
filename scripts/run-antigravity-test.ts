@@ -1,6 +1,4 @@
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { Writable } from "node:stream";
@@ -8,11 +6,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { z } from "zod";
 import type { CustomToolResult } from "../src/k8s/index.js";
-import { GetPodLogsOutputSchema, GetPodOutputSchema } from "../src/mcp/pods.js";
+import {
+	GetPodLogsOutputSchema,
+	GetPodOutputSchema,
+} from "../src/mcp/pods/index.js";
 import {
 	SpawnWorkspaceOutputSchema,
 	StopWorkspaceOutputSchema,
-} from "../src/mcp/spawner.js";
+} from "../src/mcp/spawner/types.js";
 
 const NAMESPACE = process.env.NAMESPACE || "nogoo9";
 const WORKSPACE_ID = "antigravity-test-agent";
@@ -45,7 +46,7 @@ async function main() {
 	console.log(`==> Task to execute: "${taskToExecute}"`);
 
 	console.log(`==> Connecting to MCP Server in K3d cluster...`);
-	const mcpServerUrl = "http://localhost:8080/mcp";
+	const mcpServerUrl = "http://localhost:8080/nocr/mcp";
 	const transport = new StreamableHTTPClientTransport(new URL(mcpServerUrl));
 	const client = new Client(
 		{ name: "antigravity-test-client", version: "1.0.0" },
@@ -80,7 +81,7 @@ async function main() {
 		}
 		console.log(`==> Workspace stopped. Waiting to ensure Pod is deleted...`);
 		// Wait for pod to be deleted using get_pod MCP tool
-		const expectedPodName = `ws-anonymous-${WORKSPACE_ID}`;
+		const expectedPodName = `ws-guest-${WORKSPACE_ID}`;
 		while (true) {
 			const res = (await client.callTool({
 				name: "get_pod",
@@ -192,7 +193,7 @@ async function main() {
 	console.log(`==> Server Response: ${textContent.text}`);
 
 	const match = textContent.text.match(/\(Pod: ([^\s)]+)\)/);
-	const podName = match ? match[1] : `ws-anonymous-${WORKSPACE_ID}`;
+	const podName = match ? match[1] : `ws-guest-${WORKSPACE_ID}`;
 	console.log(`==> Tracking Pod: ${podName}`);
 
 	// 4. Wait for pod to start running or terminate, and stream logs
@@ -345,7 +346,7 @@ async function main() {
 		console.log(`==> Workspace stop called successfully.`);
 
 		// Wait for pod to be deleted to ensure preStop hook finishes execution
-		const expectedPodName = `ws-anonymous-${WORKSPACE_ID}`;
+		const expectedPodName = `ws-guest-${WORKSPACE_ID}`;
 		while (true) {
 			const res = (await client.callTool({
 				name: "get_pod",
@@ -369,10 +370,13 @@ async function main() {
 	} catch (_) {}
 }
 
+const CONTAINER_NAME_REGEX = /^[a-zA-Z0-9_.-]+$/;
+
 function getK3dServerContainer(): string {
 	try {
-		const output = execSync(
-			'docker ps --filter "name=k3d-nogoo-dev-server" --format "{{.Names}}"',
+		const output = execFileSync(
+			"docker",
+			["ps", "--filter", "name=k3d-nogoo-dev-server", "--format", "{{.Names}}"],
 			{ encoding: "utf8" },
 		);
 		const names = output.trim().split("\n");
@@ -391,6 +395,9 @@ function getK3dServerContainer(): string {
 function showWorkspaceAfterRun() {
 	console.log(`\n==> Inspecting workspace state after run...`);
 	const containerName = getK3dServerContainer();
+	if (!CONTAINER_NAME_REGEX.test(containerName)) {
+		throw new Error(`Invalid container name detected: ${containerName}`);
+	}
 	const localTarPath = path.join(
 		process.cwd(),
 		"scratch",
@@ -410,13 +417,18 @@ function showWorkspaceAfterRun() {
 
 	try {
 		console.log(`==> Copying workspace archive from ${containerName}...`);
-		execSync(
-			`docker cp ${containerName}:/tmp/antigravity-backup/workspace.tar.gz ${localTarPath}`,
+		execFileSync(
+			"docker",
+			[
+				"cp",
+				`${containerName}:/tmp/antigravity-backup/workspace.tar.gz`,
+				localTarPath,
+			],
 			{ stdio: "ignore" },
 		);
 
 		console.log(`==> Extracting workspace archive locally...`);
-		execSync(`tar -xzf ${localTarPath} -C ${localExtPath}`, {
+		execFileSync("tar", ["-xzf", localTarPath, "-C", localExtPath], {
 			stdio: "ignore",
 		});
 

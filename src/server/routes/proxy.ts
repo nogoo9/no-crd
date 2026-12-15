@@ -2,14 +2,43 @@ import http from "node:http";
 import fastifyHttpProxy from "@fastify/http-proxy";
 import { getLogger } from "@logtape/logtape";
 import type { FastifyInstance } from "fastify";
-import { ANNOTATION_KEYS, config } from "~/config/index.js";
-import { computeTokenCookieTtl } from "~/server/auth.js";
+import {
+	appendSetCookie,
+	computeTokenCookieTtl,
+	formatClearCookie,
+	formatCookie,
+	resolveCookieSecure,
+} from "~/auth/index.js";
+import { config } from "~/config/index.js";
 import { getBasePrefix, setCorsHeaders } from "~/server/helpers.js";
+import { buildSanitizedUpstreamHeaders } from "~/server/proxy-common.js";
 import type { RouteDeps } from "./index.js";
+import { registerProxyAuthRoutes } from "./proxy-auth.js";
 
 const _logger = getLogger(["nogoo9", "routes", "proxy"]);
 
-import { registerProxyAuthRoutes } from "./proxy-auth.js";
+/**
+ * Rewrites `frame-ancestors` directives in a Content-Security-Policy header
+ * in linear time without vulnerable regex backtracking.
+ */
+function rewriteCspFrameAncestors(csp: string): string {
+	const directives = csp.split(";");
+	let found = false;
+	const updated = directives.map((raw) => {
+		const trimmed = raw.trim();
+		if (!trimmed) return "";
+		if (trimmed.toLowerCase().startsWith("frame-ancestors")) {
+			found = true;
+			return "frame-ancestors 'self'";
+		}
+		return trimmed;
+	});
+	const nonEmpty = updated.filter(Boolean);
+	if (!found) {
+		nonEmpty.push("frame-ancestors 'self'");
+	}
+	return nonEmpty.join("; ");
+}
 
 export async function registerProxyRoutes(
 	api: FastifyInstance,
@@ -27,44 +56,19 @@ export async function registerProxyRoutes(
 		keepAliveMsecs: 1000,
 	});
 
-	const rewriteHeaders = (request: any, headers: any) => {
-		const newHeaders = { ...headers };
-		const annotations = request.workspaceAnnotations || {};
-		const authMode = annotations[ANNOTATION_KEYS.WORKSPACE_AUTH_MODE] || "";
-		const modes = authMode
-			.split(",")
-			.map((m: string) => m.trim().toLowerCase());
+	const rewriteHeaders = (request: any, headers: any) =>
+		buildSanitizedUpstreamHeaders({
+			incomingHeaders: headers,
+			annotations: request.workspaceAnnotations,
+			jwtPayload: request.jwtPayload,
+			rawToken: request.token,
+			isAdmin: request.isAdmin,
+		});
 
-		const injectHeaders =
-			config.auth.enabled || modes.includes("inject-headers");
-
-		if (injectHeaders) {
-			// Inject user subject identity
-			const jwtPayload = request.jwtPayload;
-			if (jwtPayload) {
-				if (jwtPayload.sub) {
-					newHeaders["x-user-sub"] = jwtPayload.sub;
-				}
-				const roles = jwtPayload.realm_access?.roles || jwtPayload.roles;
-				if (roles) {
-					newHeaders["x-user-roles"] = Array.isArray(roles)
-						? roles.join(",")
-						: String(roles);
-				}
-			}
-
-			// Inject raw JWT token if present
-			const token = request.token;
-			if (token) {
-				if (config.auth.injectWorkspaceJwt) {
-					newHeaders["x-workspace-jwt"] = token;
-				}
-				newHeaders.authorization = `Bearer ${token}`;
-			}
-		}
-
-		return newHeaders;
-	};
+	const rateLimitHook = (api as any).rateLimit({
+		max: config.server.rateLimitMax,
+		timeWindow: config.server.rateLimitWindow,
+	});
 
 	// 3. HTTP Proxy with request header rewriting
 	await api.register(
@@ -73,20 +77,6 @@ export async function registerProxyRoutes(
 			upstream: "http://localhost:3000",
 			prefix: "/route/:workspaceId",
 			websocket: false,
-			wsServerOptions: {
-				handleProtocols: (protocols: Set<string> | string[]) => {
-					const arr = Array.from(protocols);
-					return arr[0] || false;
-				},
-			},
-			wsClientOptions: {
-				rewriteRequestHeaders: (headers: any, req: any) => {
-					const rewritten = rewriteHeaders(req, headers);
-					delete rewritten.host;
-					delete rewritten.Host;
-					return rewritten;
-				},
-			},
 			undici: false,
 			http: {
 				agent: config.server.proxyKeepAlive ? keepAliveAgent : undefined,
@@ -110,11 +100,10 @@ export async function registerProxyRoutes(
 						reply.getHeader("content-security-policy") ||
 						reply.getHeader("Content-Security-Policy");
 					if (typeof csp === "string") {
-						const cleanedCsp = csp.replace(
-							/frame-ancestors\s+[^;]+(;?)/gi,
-							"frame-ancestors 'self'$1",
+						reply.header(
+							"content-security-policy",
+							rewriteCspFrameAncestors(csp),
 						);
-						reply.header("content-security-policy", cleanedCsp);
 					} else {
 						reply.header("content-security-policy", "frame-ancestors 'self'");
 					}
@@ -122,21 +111,35 @@ export async function registerProxyRoutes(
 					const token = (request as any).token;
 					const workspaceId = (request as any).workspaceId;
 					if (token && workspaceId) {
-						// Cookie Path uses "/route/{id}/" prefixed with basePrefix because
-						// the cookie Path in the Set-Cookie header is matched against the
-						// full browser request path (which includes basePrefix). The logout
-						// handler also clears with the same prefix-consistent path.
-						// See ADR-011 for context on cookie path alignment.
+						const cookiePath = `${basePrefix}/route/${workspaceId}/`;
+						const secure = resolveCookieSecure(request);
 						const tokenTtl = computeTokenCookieTtl((request as any).jwtPayload);
-						reply.header(
-							"Set-Cookie",
-							`nocr_token=${token}; Path=${basePrefix}/route/${workspaceId}/; SameSite=Lax; HttpOnly; Max-Age=${tokenTtl}`,
-						);
+						if (tokenTtl > 0) {
+							appendSetCookie(
+								reply,
+								formatCookie(
+									"nocr_token",
+									token,
+									{
+										path: cookiePath,
+										httpOnly: true,
+										sameSite: "Lax",
+										maxAge: tokenTtl,
+									},
+									secure,
+								),
+							);
+						} else {
+							appendSetCookie(
+								reply,
+								formatClearCookie("nocr_token", cookiePath, secure),
+							);
+						}
 					}
 					reply.send(res.stream);
 				},
 			},
-			preHandler: proxyPreHandler,
+			preHandler: [rateLimitHook, proxyPreHandler],
 		} as any,
 	);
 }

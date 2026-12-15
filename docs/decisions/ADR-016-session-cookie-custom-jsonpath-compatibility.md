@@ -48,3 +48,9 @@ Introduce a dynamic payload reconstitution helper that maps session cookie attri
 - Session cookie authentication (`nocr_sess`) remains fully compatible when custom OIDC token layouts are used.
 - Unified guards for workspace ownership and role validation behave identically whether the request was authenticated via Bearer token or session cookie.
 - No changes to session cookie validation and minting security properties are introduced.
+
+## Amendments
+
+| Date | Change |
+|------|--------|
+| 2026-12-11 | Extended `createSessionCookie()` and `reconstructSessionPayload()` to carry and restore `scopes` (`AUTH_SCOPE_JSONPATH`), added bracketed JSONPath + `eval: false` safe segment evaluation with prototype-key rejection, attached non-enumerable `[SESSION_CLAIMS_SYMBOL]` canonical claims, and injected `rolesJsonPath`/`scopeJsonPath` into UI `window.__NOCR_OAUTH_CONFIG__`. |

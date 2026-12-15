@@ -1,10 +1,28 @@
 import type * as k8s from "@kubernetes/client-node";
 import { getLogger } from "@logtape/logtape";
+import { toDns1123Label } from "~/auth/index.js";
 import { ANNOTATION_KEYS } from "~/config/index.js";
 import { getK8sError } from "./errors.js";
 import type { PodCreateArgs } from "./schemas.js";
 
 const logger = getLogger(["nogoo9", "k8s-pods"]);
+
+/**
+ * Rejects reserved label keys (`app` or `nogoo9/*`, including `null` patch deletions)
+ * on caller-supplied Kubernetes Pod labels.
+ */
+export function assertNoReservedPodLabels(
+	labels?: Record<string, unknown>,
+): void {
+	if (!labels || typeof labels !== "object") return;
+	for (const key of Object.keys(labels)) {
+		if (key === "app" || key.startsWith("nogoo9/")) {
+			throw new Error(
+				`Reserved pod label '${key}' cannot be set or modified by callers.`,
+			);
+		}
+	}
+}
 
 /**
  * Maps a full raw Kubernetes V1Pod structure to a simplified metadata and status summary.
@@ -45,10 +63,10 @@ export async function provisionServiceAccount(
 	coreApi: k8s.CoreV1Api,
 	ns: string,
 	workspaceId: string,
-	roleArn: string,
+	roleArn?: string,
 	userSub?: string,
 ): Promise<string> {
-	const saName = `ws-sa-${workspaceId}`;
+	const saName = toDns1123Label(`ws-sa-${workspaceId}`);
 	logger.info(
 		"Provisioning ServiceAccount '{saName}' in namespace '{ns}' for IAM Role '{roleArn}'",
 		{
@@ -64,7 +82,7 @@ export async function provisionServiceAccount(
 			name: saName,
 			namespace: ns,
 			annotations: {
-				"eks.amazonaws.com/role-arn": roleArn,
+				...(roleArn ? { "eks.amazonaws.com/role-arn": roleArn } : {}),
 				...(userSub ? { [ANNOTATION_KEYS.USER_SUB]: userSub } : {}),
 			},
 			labels: {

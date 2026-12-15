@@ -1,7 +1,13 @@
 import { getLogger } from "@logtape/logtape";
+import {
+	toDns1123Label,
+	validateK8sLabelSub,
+	WORKSPACE_ID_REGEX,
+} from "~/auth/index.js";
 import { ANNOTATION_KEYS, config } from "~/config/index.js";
 import {
 	applySpawnerAnnotations,
+	assertNoReservedPodLabels,
 	createPodFromArgs,
 	DEFAULT_NAMESPACE,
 	errorResult,
@@ -30,7 +36,17 @@ function resolveActiveJwt(
 	jwtPayload: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
 	const store = requestContextStore.getStore();
-	return jwtPayload || store?.jwtPayload;
+	return config.auth.enabled
+		? store?.jwtPayload
+		: jwtPayload || store?.jwtPayload;
+}
+
+function assertValidWorkspaceId(id: string): void {
+	if (!WORKSPACE_ID_REGEX.test(id)) {
+		throw new Error(
+			`Invalid workspace ID "${id}". Must match ^[a-zA-Z0-9_-]{1,63}$.`,
+		);
+	}
 }
 
 export function listWorkspacesHandler(k8sContext: K8sContext) {
@@ -151,6 +167,19 @@ export function spawnWorkspaceHandler(k8sContext: K8sContext) {
 				activeJwtPayload,
 				"workspace:write",
 			);
+			assertValidWorkspaceId(id);
+			if (targetUserSub !== undefined) {
+				validateK8sLabelSub(targetUserSub);
+			}
+			assertNoReservedPodLabels(labels);
+			assertNoReservedPodLabels(
+				(spec as { labels?: Record<string, unknown> } | undefined)?.labels,
+			);
+			assertNoReservedPodLabels(
+				(topLevelOverrides as { labels?: Record<string, unknown> } | undefined)
+					?.labels,
+			);
+
 			let userSub = authCtx.userSub;
 			if (targetUserSub && targetUserSub !== userSub) {
 				if (config.auth.enabled && !authCtx.isAdmin) {
@@ -277,22 +306,25 @@ export function spawnWorkspaceHandler(k8sContext: K8sContext) {
 				);
 			}
 
+			const mergedAnnotations = {
+				...resolvedAnnotations,
+				...(annotations || {}),
+			};
+			const roleArn = mergedAnnotations[ANNOTATION_KEYS.IAM_ROLE_ARN]?.trim();
+
 			let serviceAccountName = mergedSpec.serviceAccountName;
-			if (!serviceAccountName) {
+			if (!serviceAccountName && roleArn) {
 				serviceAccountName = await provisionServiceAccount(
 					k8sContext.coreApi,
 					ns,
 					id,
+					roleArn,
 					userSub,
 				);
 				mergedSpec.serviceAccountName = serviceAccountName;
 			}
 
-			const podName = `ws-${userSub}-${id}`;
-			const mergedAnnotations = {
-				...resolvedAnnotations,
-				...(annotations || {}),
-			};
+			const podName = toDns1123Label(`ws-${userSub}-${id}`);
 			const mergedLabels = {
 				...resolvedLabels,
 				...(labels || {}),
@@ -389,6 +421,7 @@ export function stopWorkspaceHandler(k8sContext: K8sContext) {
 				activeJwtPayload,
 				"workspace:write",
 			);
+			assertValidWorkspaceId(id);
 			const labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${id}${authCtx.subFilter}`;
 
 			const res = await k8sContext.coreApi.listNamespacedPod({
@@ -471,6 +504,7 @@ export function getWorkspaceHandler(k8sContext: K8sContext) {
 		);
 		try {
 			const authCtx = verifyAuthAndGetContext(activeJwtPayload, "read");
+			assertValidWorkspaceId(id);
 			const labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${id}${authCtx.subFilter}`;
 
 			const res = await k8sContext.coreApi.listNamespacedPod({
@@ -540,6 +574,7 @@ export function getWorkspaceEventsHandler(k8sContext: K8sContext) {
 		);
 		try {
 			const authCtx = verifyAuthAndGetContext(activeJwtPayload, "read");
+			assertValidWorkspaceId(id);
 			const labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${id}${authCtx.subFilter}`;
 
 			const res = await k8sContext.coreApi.listNamespacedPod({
@@ -627,6 +662,7 @@ export function upgradeWorkspaceHandler(k8sContext: K8sContext) {
 				activeJwtPayload,
 				"workspace:write",
 			);
+			assertValidWorkspaceId(id);
 			const result = await upgradeWorkspaceInner(
 				k8sContext,
 				id,
@@ -784,6 +820,7 @@ export function runAgentInWorkspaceHandler(k8sContext: K8sContext) {
 				activeJwtPayload,
 				"workspace:write",
 			);
+			assertValidWorkspaceId(id);
 			const labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${id}${authCtx.subFilter}`;
 
 			const res = await k8sContext.coreApi.listNamespacedPod({

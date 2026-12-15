@@ -1,10 +1,19 @@
 import { getLogger } from "@logtape/logtape";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { ANNOTATION_KEYS, config } from "~/config/index.js";
-import { requestContextStore } from "~/k8s/index.js";
 import {
+	appendSetCookie,
+	computeRefreshCookieTtl,
+	extractUserIdentity,
+	formatClearCookie,
+	formatCookie,
+	InvalidUserIdentityError,
+	resolveCookieSecure,
+} from "~/auth/index.js";
+import { ANNOTATION_KEYS, config } from "~/config/index.js";
+import { isAdminUser, requestContextStore } from "~/k8s/index.js";
+import {
+	buildOAuthProtectedResourceMetadata,
 	getBasePrefix,
-	getRequestHostAndProto,
 	setCorsHeaders,
 } from "~/server/helpers.js";
 import { APP_VERSION } from "~/version.js";
@@ -15,31 +24,22 @@ const logger = getLogger(["nogoo9", "routes", "mcp"]);
 export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 	const basePrefix = getBasePrefix();
 	const { requireAuth, requireMcpAuth } = deps.guards;
+	const routeRateLimit = {
+		config: {
+			rateLimit: {
+				max: config.server.rateLimitMax,
+				timeWindow: config.server.rateLimitWindow,
+			},
+		},
+	};
 
-	// OAuth protected resource metadata endpoint
-	api.get("/.well-known/oauth-protected-resource", async (request, reply) => {
-		const { host, proto } = getRequestHostAndProto(request);
-		const resourceUrl = `${proto}://${host}${basePrefix}`;
-		const authIssuer = config.auth.issuer;
-		const scopesSupported = new Set<string>();
-		if (config.auth.requiredReadScope) {
-			scopesSupported.add(config.auth.requiredReadScope);
-		}
-		if (config.auth.requiredWriteScope) {
-			scopesSupported.add(config.auth.requiredWriteScope);
-		}
-		if (scopesSupported.size === 0) {
-			scopesSupported.add("mcp");
-		}
-
-		setCorsHeaders(reply);
-		return {
-			resource: resourceUrl,
-			authorization_servers: authIssuer ? [authIssuer] : [],
-			scopes_supported: Array.from(scopesSupported),
-			bearer_methods_supported: ["header"],
-		};
-	});
+	// OAuth protected resource metadata endpoint (mounted only when prefixed; root handled by createFastifyApp)
+	if (basePrefix !== "") {
+		api.get("/.well-known/oauth-protected-resource", async (request, reply) => {
+			setCorsHeaders(reply);
+			return buildOAuthProtectedResourceMetadata(request, basePrefix);
+		});
+	}
 
 	// Health check endpoints
 	const healthHandler = async (
@@ -81,52 +81,106 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 	api.get("/mcp/healthz", healthHandler);
 
 	// Logout endpoints
-	const logoutHandler = async (
+	const logoutGetHandler = async (
 		_request: FastifyRequest,
 		reply: FastifyReply,
 	) => {
 		setCorsHeaders(reply);
+		reply.header("Allow", "POST");
+		reply.status(405);
+		return reply.send({
+			error: "Method Not Allowed",
+			message: "Use POST /logout to log out",
+		});
+	};
 
-		const cookiesToClear: string[] = [
-			`nocr_token=; Path=/; SameSite=Lax; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`,
-			`nocr_sess=; Path=/; SameSite=Lax; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`,
-			`nocr_refresh=; Path=/; SameSite=Lax; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`,
-		];
+	const logoutHandler = async (
+		request: FastifyRequest,
+		reply: FastifyReply,
+	) => {
+		setCorsHeaders(reply);
+		const secureCookie = resolveCookieSecure(request);
 
-		try {
-			const { DEFAULT_NAMESPACE, MODE, resolveNamespace } = await import(
-				"~/k8s/index.js"
-			);
-			const ns = resolveNamespace(undefined, MODE, DEFAULT_NAMESPACE);
-			const k8sCtx = deps.getK8sContext();
-			const res = await k8sCtx.coreApi.listNamespacedPod({
-				namespace: ns,
-				labelSelector: `${ANNOTATION_KEYS.TYPE}=workspace`,
-			});
-			const workspaceIds = res.items
-				.map((pod: any) => pod.metadata?.labels?.[ANNOTATION_KEYS.WORKSPACE_ID])
-				.filter(Boolean);
+		appendSetCookie(reply, formatClearCookie("nocr_token", "/", secureCookie));
+		appendSetCookie(reply, formatClearCookie("nocr_sess", "/", secureCookie));
+		appendSetCookie(
+			reply,
+			formatClearCookie("nocr_refresh", "/", secureCookie),
+		);
 
-			// Clear per-workspace nocr_token cookies using matching prefixed paths.
-			// See ADR-011.
-			for (const id of workspaceIds) {
-				cookiesToClear.push(
-					`nocr_token=; Path=${basePrefix}/route/${id}/; SameSite=Lax; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`,
-				);
+		const jwtPayload = (request as any).jwtPayload as
+			| Record<string, unknown>
+			| undefined;
+		if (config.auth.enabled && jwtPayload) {
+			try {
+				let isAdmin = false;
+				try {
+					isAdmin = isAdminUser(jwtPayload);
+				} catch (err) {
+					if (!(err instanceof InvalidUserIdentityError)) {
+						throw err;
+					}
+					isAdmin = false;
+				}
+
+				let labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace`;
+				let canQuery = isAdmin;
+				if (!isAdmin) {
+					try {
+						const userSub = extractUserIdentity(
+							jwtPayload,
+							config.auth.subJsonPath,
+						);
+						labelSelector += `,${ANNOTATION_KEYS.USER_SUB}=${userSub}`;
+						canQuery = true;
+					} catch {
+						canQuery = false;
+					}
+				}
+
+				if (canQuery) {
+					const { DEFAULT_NAMESPACE, MODE, resolveNamespace } = await import(
+						"~/k8s/index.js"
+					);
+					const ns = resolveNamespace(undefined, MODE, DEFAULT_NAMESPACE);
+					const k8sCtx = deps.getK8sContext();
+					const res = await k8sCtx.coreApi.listNamespacedPod({
+						namespace: ns,
+						labelSelector,
+					});
+					const workspaceIds = res.items
+						.map(
+							(pod: any) =>
+								pod.metadata?.labels?.[ANNOTATION_KEYS.WORKSPACE_ID],
+						)
+						.filter(Boolean);
+
+					// Clear per-workspace nocr_token cookies using matching prefixed paths.
+					// See ADR-011.
+					for (const id of workspaceIds) {
+						appendSetCookie(
+							reply,
+							formatClearCookie(
+								"nocr_token",
+								`${basePrefix}/route/${id}/`,
+								secureCookie,
+							),
+						);
+					}
+				}
+			} catch (err) {
+				logger.error("Failed to list workspaces for cookie clearing: {error}", {
+					error: err,
+				});
 			}
-		} catch (err) {
-			logger.error("Failed to list workspaces for cookie clearing: {error}", {
-				error: err,
-			});
 		}
 
-		reply.header("Set-Cookie", cookiesToClear);
 		return reply.send({ message: "Logged out" });
 	};
-	api.get("/logout", logoutHandler);
-	api.get("/mcp/logout", logoutHandler);
-	api.post("/logout", logoutHandler);
-	api.post("/mcp/logout", logoutHandler);
+	api.get("/logout", routeRateLimit, logoutGetHandler);
+	api.get("/mcp/logout", routeRateLimit, logoutGetHandler);
+	api.post("/logout", routeRateLimit, logoutHandler);
+	api.post("/mcp/logout", routeRateLimit, logoutHandler);
 
 	// Refresh token setup endpoints
 	const setRefreshHandler = async (
@@ -161,14 +215,23 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 			}
 
 			const encrypted = encryptRefreshToken(refresh_token, sessKey);
-			const { computeRefreshCookieTtl } = await import("~/server/auth.js");
 			const refreshTtl = computeRefreshCookieTtl(
 				typeof refresh_expires_in === "number" ? refresh_expires_in : undefined,
 			);
 
-			reply.header(
-				"Set-Cookie",
-				`nocr_refresh=${encrypted}; Path=/; SameSite=Lax; HttpOnly; Max-Age=${refreshTtl}`,
+			appendSetCookie(
+				reply,
+				formatCookie(
+					"nocr_refresh",
+					encrypted,
+					{
+						path: "/",
+						httpOnly: true,
+						sameSite: "Lax",
+						maxAge: refreshTtl,
+					},
+					resolveCookieSecure(request),
+				),
 			);
 
 			return { ok: true };
@@ -183,10 +246,14 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 			});
 		}
 	};
-	api.post("/auth/set-refresh", { preHandler: requireAuth }, setRefreshHandler);
+	api.post(
+		"/auth/set-refresh",
+		{ ...routeRateLimit, preHandler: requireAuth },
+		setRefreshHandler,
+	);
 	api.post(
 		"/mcp/auth/set-refresh",
-		{ preHandler: requireAuth },
+		{ ...routeRateLimit, preHandler: requireAuth },
 		setRefreshHandler,
 	);
 
@@ -207,14 +274,19 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 			);
 			return report;
 		} catch (err) {
+			logger.error("Failed to evaluate permissions: {error}", { error: err });
 			reply.status(500);
-			return { error: err instanceof Error ? err.message : String(err) };
+			return { error: "Internal Server Error" };
 		}
 	};
-	api.get("/permissions", { preHandler: requireMcpAuth }, permissionsHandler);
+	api.get(
+		"/permissions",
+		{ ...routeRateLimit, preHandler: requireMcpAuth },
+		permissionsHandler,
+	);
 	api.get(
 		"/mcp/permissions",
-		{ preHandler: requireMcpAuth },
+		{ ...routeRateLimit, preHandler: requireMcpAuth },
 		permissionsHandler,
 	);
 
@@ -302,18 +374,21 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 	api.route({
 		method: ["GET", "POST"],
 		url: "/mcp",
+		...routeRateLimit,
 		preHandler: requireMcpAuth,
 		handler: mcpHandler,
 	});
 	api.route({
 		method: ["GET", "POST"],
 		url: "/mcp/mcp",
+		...routeRateLimit,
 		preHandler: requireMcpAuth,
 		handler: mcpHandler,
 	});
 	api.route({
 		method: ["GET", "POST"],
 		url: "/mcp/",
+		...routeRateLimit,
 		preHandler: requireMcpAuth,
 		handler: mcpHandler,
 	});

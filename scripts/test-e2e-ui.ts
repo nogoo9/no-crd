@@ -75,6 +75,58 @@ async function runUiE2eTest() {
 		}
 		console.log("✓ GET /api/themes/default returned 200 OK");
 
+		// 5b. Verify dynamic rolesJsonPath/scopeJsonPath injection, <title> HTML escaping, and </script> payload escaping
+		const prevTitle = process.env.UI_TITLE;
+		const prevRolesPath = process.env.AUTH_ROLES_JSONPATH;
+		const prevScopePath = process.env.AUTH_SCOPE_JSONPATH;
+		process.env.UI_TITLE = 'nogoo9 <script>alert("xss")</script> Title';
+		process.env.AUTH_ROLES_JSONPATH = "$['https://example.com/roles']";
+		process.env.AUTH_SCOPE_JSONPATH = "$.custom.scopes";
+
+		const customApp = await createFastifyApp();
+		const customAddress = await customApp.listen({
+			port: 0,
+			host: "127.0.0.1",
+		});
+		try {
+			const customUiResp = await fetch(`${customAddress}/ui`);
+			if (!customUiResp.ok) {
+				throw new Error(`Custom GET /ui failed: ${customUiResp.status}`);
+			}
+			const customHtml = await customUiResp.text();
+			if (
+				!customHtml.includes(
+					"<title>nogoo9 &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; Title</title>",
+				)
+			) {
+				throw new Error("Expected HTML-escaped <title> in UI HTML");
+			}
+			if (customHtml.includes('<script>alert("xss")</script>')) {
+				throw new Error("Unescaped <script> tag leaked into inline UI HTML");
+			}
+			if (
+				!customHtml.includes(
+					'"rolesJsonPath":"$[\'https://example.com/roles\']"',
+				) ||
+				!customHtml.includes('"scopeJsonPath":"$.custom.scopes"')
+			) {
+				throw new Error(
+					"Missing rolesJsonPath or scopeJsonPath in window.__NOCR_OAUTH_CONFIG__",
+				);
+			}
+			console.log(
+				"✓ Injected rolesJsonPath/scopeJsonPath config and HTML/script escaping verified",
+			);
+		} finally {
+			await customApp.close();
+			if (prevTitle === undefined) delete process.env.UI_TITLE;
+			else process.env.UI_TITLE = prevTitle;
+			if (prevRolesPath === undefined) delete process.env.AUTH_ROLES_JSONPATH;
+			else process.env.AUTH_ROLES_JSONPATH = prevRolesPath;
+			if (prevScopePath === undefined) delete process.env.AUTH_SCOPE_JSONPATH;
+			else process.env.AUTH_SCOPE_JSONPATH = prevScopePath;
+		}
+
 		// 6. Extract and evaluate bundled UI JavaScript
 		const scriptMatch = uiHtml.match(
 			/<script type="module">([\s\S]*?)<\/script>/i,

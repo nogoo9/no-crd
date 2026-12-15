@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 const registeredTools = new Map<string, (...args: any[]) => any>();
 
 import * as extApps from "@modelcontextprotocol/ext-apps/server";
+import { ANNOTATION_KEYS } from "~/config/index.js";
+import { requestContextStore } from "~/k8s/index.js";
 
 // Mock K8s dependencies
 const coreApi = {
@@ -25,6 +27,7 @@ const k8sContext = {
 } as any;
 
 // Import target under test (needs mock to be registered first)
+import { runAgentInWorkspaceHandler } from "./handlers/index.js";
 import { registerSpawnerTools } from "./index.js";
 
 describe("Spawner MCP Tools - get_workspace", () => {
@@ -47,6 +50,7 @@ describe("Spawner MCP Tools - get_workspace", () => {
 			"get_workspace_events",
 			"upgrade_workspace",
 			"upgrade_all_workspaces",
+			"run_agent_in_workspace",
 		]);
 		process.env.AUTH_ENABLED = "false";
 		process.env.AUTH_REQUIRED_READ_ROLE = "";
@@ -204,11 +208,10 @@ describe("Spawner MCP Tools - get_workspace", () => {
 
 		const handler = registeredTools.get("get_workspace");
 		expect(handler).toBeDefined();
-		const result = await handler!({
-			id: "ws-123",
-			namespace: "default",
-			jwtPayload: { sub: "user-456" },
-		});
+		const result = await requestContextStore.run(
+			{ jwtPayload: { sub: "user-456" } },
+			() => handler!({ id: "ws-123", namespace: "nogoo9" }),
+		);
 
 		expect(listSpy).toHaveBeenCalledTimes(1);
 		const firstCall = listSpy.mock.calls[0] as any;
@@ -257,10 +260,10 @@ describe("Spawner MCP Tools - get_workspace", () => {
 
 		test("list_workspaces blocks if read scope is missing", async () => {
 			const handler = registeredTools.get("list_workspaces")!;
-			const result = await handler({
-				namespace: "default",
-				jwtPayload: { sub: "user-abc", scope: "openid profile" },
-			});
+			const result = await requestContextStore.run(
+				{ jwtPayload: { sub: "user-abc", scope: "openid profile" } },
+				() => handler({ namespace: "nogoo9" }),
+			);
 			expect(result.isError).toBe(true);
 			expect(result.message).toContain(
 				"Forbidden: Missing required scope: mcp:read",
@@ -273,21 +276,24 @@ describe("Spawner MCP Tools - get_workspace", () => {
 			} as any);
 
 			const handler = registeredTools.get("list_workspaces")!;
-			const result = await handler({
-				namespace: "default",
-				jwtPayload: { sub: "user-abc", scope: "openid mcp:read" },
-			});
+			const result = await requestContextStore.run(
+				{ jwtPayload: { sub: "user-abc", scope: "openid mcp:read" } },
+				() => handler({ namespace: "nogoo9" }),
+			);
 			expect(result.isError).toBeUndefined();
 		});
 
 		test("spawn_workspace blocks if write scope is missing", async () => {
 			const handler = registeredTools.get("spawn_workspace")!;
-			const result = await handler({
-				id: "ws-123",
-				namespace: "default",
-				jwtPayload: { sub: "user-abc", scope: "openid mcp:read" },
-				spec: { containers: [] },
-			});
+			const result = await requestContextStore.run(
+				{ jwtPayload: { sub: "user-abc", scope: "openid mcp:read" } },
+				() =>
+					handler({
+						id: "ws-123",
+						namespace: "nogoo9",
+						spec: { containers: [] },
+					}),
+			);
 			expect(result.isError).toBe(true);
 			expect(result.message).toContain(
 				"Forbidden: Missing required scope: mcp:write",
@@ -919,6 +925,7 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 			"get_workspace_events",
 			"upgrade_workspace",
 			"upgrade_all_workspaces",
+			"run_agent_in_workspace",
 		]);
 		process.env.AUTH_ENABLED = "true";
 		process.env.AUTH_ADMIN_ROLE = "admin";
@@ -949,17 +956,22 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 		} as any);
 
 		const handler = registeredTools.get("spawn_workspace")!;
-		const result = await handler({
-			id: "ws-1",
-			namespace: "default",
-			spec: { containers: [{ name: "agent", image: "node" }] },
-			jwtPayload: {
-				sub: "admin-user",
-				scope: "nogoo9:admin",
-				realm_access: { roles: ["admin"] },
+		const result = await requestContextStore.run(
+			{
+				jwtPayload: {
+					sub: "admin-user",
+					scope: "nogoo9:admin",
+					realm_access: { roles: ["admin"] },
+				},
 			},
-			userSub: "user-target",
-		});
+			() =>
+				handler({
+					id: "ws-1",
+					namespace: "nogoo9",
+					spec: { containers: [{ name: "agent", image: "node" }] },
+					userSub: "user-target",
+				}),
+		);
 
 		expect(result.isError).toBeUndefined();
 		expect(createSpy).toHaveBeenCalledTimes(1);
@@ -975,17 +987,22 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 		} as any);
 
 		const handler = registeredTools.get("spawn_workspace")!;
-		const result = await handler({
-			id: "ws-1",
-			namespace: "default",
-			spec: { containers: [{ name: "agent", image: "node" }] },
-			jwtPayload: {
-				sub: "admin-user",
-				scope: "nogoo9:write",
-				realm_access: { roles: ["admin"] },
+		const result = await requestContextStore.run(
+			{
+				jwtPayload: {
+					sub: "admin-user",
+					scope: "nogoo9:write",
+					realm_access: { roles: ["admin"] },
+				},
 			},
-			userSub: "user-target",
-		});
+			() =>
+				handler({
+					id: "ws-1",
+					namespace: "nogoo9",
+					spec: { containers: [{ name: "agent", image: "node" }] },
+					userSub: "user-target",
+				}),
+		);
 
 		expect(result.isError).toBe(true);
 		expect(result.message).toContain(
@@ -1001,16 +1018,21 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 		} as any);
 
 		const handler = registeredTools.get("spawn_workspace")!;
-		const result = await handler({
-			id: "ws-1",
-			namespace: "default",
-			spec: { containers: [{ name: "agent", image: "node" }] },
-			jwtPayload: {
-				sub: "non-admin-user",
-				realm_access: { roles: ["user"] },
+		const result = await requestContextStore.run(
+			{
+				jwtPayload: {
+					sub: "non-admin-user",
+					realm_access: { roles: ["user"] },
+				},
 			},
-			userSub: "user-target",
-		});
+			() =>
+				handler({
+					id: "ws-1",
+					namespace: "nogoo9",
+					spec: { containers: [{ name: "agent", image: "node" }] },
+					userSub: "user-target",
+				}),
+		);
 
 		expect(result.isError).toBe(true);
 		expect(result.message).toContain(
@@ -1025,14 +1047,16 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 		} as any);
 
 		const handler = registeredTools.get("list_workspaces")!;
-		await handler({
-			namespace: "default",
-			jwtPayload: {
-				sub: "admin-user",
-				scope: "nogoo9:admin",
-				realm_access: { roles: ["admin"] },
+		await requestContextStore.run(
+			{
+				jwtPayload: {
+					sub: "admin-user",
+					scope: "nogoo9:admin",
+					realm_access: { roles: ["admin"] },
+				},
 			},
-		});
+			() => handler({ namespace: "nogoo9" }),
+		);
 
 		expect(listSpy).toHaveBeenCalledTimes(1);
 		const labelSelector = (listSpy.mock.calls[0] as any)[0].labelSelector;
@@ -1045,14 +1069,16 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 		} as any);
 
 		const handler = registeredTools.get("list_workspaces")!;
-		await handler({
-			namespace: "default",
-			jwtPayload: {
-				sub: "admin-user",
-				scope: "nogoo9:read",
-				realm_access: { roles: ["admin"] },
+		await requestContextStore.run(
+			{
+				jwtPayload: {
+					sub: "admin-user",
+					scope: "nogoo9:read",
+					realm_access: { roles: ["admin"] },
+				},
 			},
-		});
+			() => handler({ namespace: "nogoo9" }),
+		);
 
 		expect(listSpy).toHaveBeenCalledTimes(1);
 		const labelSelector = (listSpy.mock.calls[0] as any)[0].labelSelector;
@@ -1067,13 +1093,15 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 		} as any);
 
 		const handler = registeredTools.get("list_workspaces")!;
-		await handler({
-			namespace: "default",
-			jwtPayload: {
-				sub: "regular-user",
-				realm_access: { roles: ["viewer"] },
+		await requestContextStore.run(
+			{
+				jwtPayload: {
+					sub: "regular-user",
+					realm_access: { roles: ["viewer"] },
+				},
 			},
-		});
+			() => handler({ namespace: "nogoo9" }),
+		);
 
 		expect(listSpy).toHaveBeenCalledTimes(1);
 		const labelSelector = (listSpy.mock.calls[0] as any)[0].labelSelector;
@@ -1113,15 +1141,16 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 			);
 
 			const handler = registeredTools.get("get_workspace_events")!;
-			const result = await handler({
-				id: "ws-abc",
-				namespace: "default",
-				jwtPayload: {
-					sub: "admin-user",
-					scope: "nogoo9:admin",
-					realm_access: { roles: ["admin"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "admin-user",
+						scope: "nogoo9:admin",
+						realm_access: { roles: ["admin"] },
+					},
 				},
-			});
+				() => handler({ id: "ws-abc", namespace: "nogoo9" }),
+			);
 
 			expect(listSpy).toHaveBeenCalledTimes(1);
 			expect(eventsSpy).toHaveBeenCalledTimes(1);
@@ -1222,15 +1251,16 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 			);
 
 			const handler = registeredTools.get("upgrade_workspace")!;
-			const result = await handler({
-				id: "ws-xyz",
-				namespace: "default",
-				jwtPayload: {
-					sub: "admin-user",
-					scope: "nogoo9:admin",
-					realm_access: { roles: ["admin"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "admin-user",
+						scope: "nogoo9:admin",
+						realm_access: { roles: ["admin"] },
+					},
 				},
-			});
+				() => handler({ id: "ws-xyz", namespace: "nogoo9" }),
+			);
 
 			expect(result.isError).toBeUndefined();
 			expect(result.structuredContent.status).toBe("upgrading");
@@ -1300,14 +1330,15 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 			);
 
 			const handler = registeredTools.get("upgrade_workspace")!;
-			const result = await handler({
-				id: "ws-user-b",
-				namespace: "default",
-				jwtPayload: {
-					sub: "user-a",
-					realm_access: { roles: ["user"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "user-a",
+						realm_access: { roles: ["user"] },
+					},
 				},
-			});
+				() => handler({ id: "ws-user-b", namespace: "nogoo9" }),
+			);
 
 			expect(result.isError).toBe(true);
 			expect(result.message).toContain(
@@ -1352,14 +1383,15 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 			} as any);
 
 			const handler = registeredTools.get("upgrade_workspace")!;
-			const result = await handler({
-				id: "ws-user-a",
-				namespace: "default",
-				jwtPayload: {
-					sub: "user-a",
-					realm_access: { roles: ["user"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "user-a",
+						realm_access: { roles: ["user"] },
+					},
 				},
-			});
+				() => handler({ id: "ws-user-a", namespace: "nogoo9" }),
+			);
 
 			expect(result.isError).toBeUndefined();
 			expect(result.structuredContent.status).toBe("upgrading");
@@ -1369,13 +1401,15 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 	describe("upgrade_all_workspaces", () => {
 		test("upgrade_all_workspaces as non-admin is forbidden", async () => {
 			const handler = registeredTools.get("upgrade_all_workspaces")!;
-			const result = await handler({
-				namespace: "default",
-				jwtPayload: {
-					sub: "user-a",
-					realm_access: { roles: ["user"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "user-a",
+						realm_access: { roles: ["user"] },
+					},
 				},
-			});
+				() => handler({ namespace: "nogoo9" }),
+			);
 
 			expect(result.isError).toBe(true);
 			expect(result.message).toContain(
@@ -1446,14 +1480,16 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 			);
 
 			const handler = registeredTools.get("upgrade_all_workspaces")!;
-			const result = await handler({
-				namespace: "default",
-				jwtPayload: {
-					sub: "admin-user",
-					scope: "nogoo9:admin",
-					realm_access: { roles: ["admin"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "admin-user",
+						scope: "nogoo9:admin",
+						realm_access: { roles: ["admin"] },
+					},
 				},
-			});
+				() => handler({ namespace: "nogoo9" }),
+			);
 
 			expect(result.isError).toBeUndefined();
 			expect(result.structuredContent.upgraded).toEqual([
@@ -1500,26 +1536,31 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 			);
 
 			const handler = registeredTools.get("spawn_workspace")!;
-			const result = await handler({
-				id: "ws-custom",
-				templateRef: "default-template",
-				jwtPayload: {
-					sub: "admin",
-					scope: "nogoo9:admin",
-					realm_access: { roles: ["admin"] },
-				},
-				containerOverrides: [
-					{
-						name: "workspace",
-						image: "custom-image:2.0",
-						env: [{ name: "CUSTOM_VAR", value: "custom-value" }],
-						resources: {
-							limits: { cpu: "2", memory: "2Gi" },
-							requests: { cpu: "500m", memory: "512Mi" },
-						},
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "admin",
+						scope: "nogoo9:admin",
+						realm_access: { roles: ["admin"] },
 					},
-				],
-			});
+				},
+				() =>
+					handler({
+						id: "ws-custom",
+						templateRef: "default-template",
+						containerOverrides: [
+							{
+								name: "workspace",
+								image: "custom-image:2.0",
+								env: [{ name: "CUSTOM_VAR", value: "custom-value" }],
+								resources: {
+									limits: { cpu: "2", memory: "2Gi" },
+									requests: { cpu: "500m", memory: "512Mi" },
+								},
+							},
+						],
+					}),
+			);
 
 			expect(result.isError).toBeUndefined();
 			expect(createSpy).toHaveBeenCalled();
@@ -1584,30 +1625,40 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 				const handler = registeredTools.get("spawn_workspace")!;
 
 				// Non-admin user 'user1' attempting to spawn a second workspace -> throws quota error
-				const nonAdminResult = await handler({
-					id: "ws-new-2",
-					templateRef: "default-template",
-					jwtPayload: {
-						sub: "user1",
-						scope: "nogoo9:write",
-						realm_access: { roles: ["user"] },
+				const nonAdminResult = await requestContextStore.run(
+					{
+						jwtPayload: {
+							sub: "user1",
+							scope: "nogoo9:write",
+							realm_access: { roles: ["user"] },
+						},
 					},
-				});
+					() =>
+						handler({
+							id: "ws-new-2",
+							templateRef: "default-template",
+						}),
+				);
 				expect(nonAdminResult.isError).toBe(true);
 				expect(
 					JSON.stringify(nonAdminResult.content || nonAdminResult),
 				).toContain("reached the maximum allowed concurrent workspace limit");
 
 				// Admin user attempting to spawn -> bypasses quota limit
-				const adminResult = await handler({
-					id: "ws-admin-2",
-					templateRef: "default-template",
-					jwtPayload: {
-						sub: "admin",
-						scope: "nogoo9:admin",
-						realm_access: { roles: ["admin"] },
+				const adminResult = await requestContextStore.run(
+					{
+						jwtPayload: {
+							sub: "admin",
+							scope: "nogoo9:admin",
+							realm_access: { roles: ["admin"] },
+						},
 					},
-				});
+					() =>
+						handler({
+							id: "ws-admin-2",
+							templateRef: "default-template",
+						}),
+				);
 				expect(adminResult.isError).toBeUndefined();
 			} finally {
 				process.env.MAX_WORKSPACES_PER_USER = originalMax;
@@ -1646,34 +1697,267 @@ describe("Spawner MCP Tools - Admin Capabilities", () => {
 				const handler = registeredTools.get("spawn_workspace")!;
 
 				// User with only 'user' role -> blocked
-				const blockedRes = await handler({
-					id: "ws-restricted",
-					templateRef: "lead-dev-template",
-					jwtPayload: {
-						sub: "dev-user",
-						scope: "nogoo9:write",
-						realm_access: { roles: ["user"] },
+				const blockedRes = await requestContextStore.run(
+					{
+						jwtPayload: {
+							sub: "dev-user",
+							scope: "nogoo9:write",
+							realm_access: { roles: ["user"] },
+						},
 					},
-				});
+					() =>
+						handler({
+							id: "ws-restricted",
+							templateRef: "lead-dev-template",
+						}),
+				);
 				expect(blockedRes.isError).toBe(true);
 				expect(JSON.stringify(blockedRes.content || blockedRes)).toContain(
 					"Missing required role for template",
 				);
 
 				// User with 'lead-dev' role -> allowed
-				const allowedRes = await handler({
-					id: "ws-allowed",
-					templateRef: "lead-dev-template",
-					jwtPayload: {
-						sub: "lead-user",
-						scope: "nogoo9:write",
-						realm_access: { roles: ["lead-dev", "viewer"] },
+				const allowedRes = await requestContextStore.run(
+					{
+						jwtPayload: {
+							sub: "lead-user",
+							scope: "nogoo9:write",
+							realm_access: { roles: ["lead-dev", "viewer"] },
+						},
 					},
-				});
+					() =>
+						handler({
+							id: "ws-allowed",
+							templateRef: "lead-dev-template",
+						}),
+				);
 				expect(allowedRes.isError).toBeUndefined();
 			} finally {
 				process.env.AUTH_ENABLED = originalAuth;
 			}
+		});
+	});
+
+	describe("security hardening: context isolation, labels, IDs, & ServiceAccounts", () => {
+		afterEach(() => {
+			if ((coreApi as any).createNamespacedServiceAccount?.mockRestore) {
+				spyOn(coreApi, "createNamespacedServiceAccount").mockRestore();
+			}
+		});
+
+		test("ignores forged args.jwtPayload when AUTH_ENABLED=true", async () => {
+			const listSpy = spyOn(coreApi, "listNamespacedPod").mockResolvedValue({
+				items: [],
+			} as any);
+			const handler = registeredTools.get("list_workspaces")!;
+
+			// Empty requestContextStore -> fails despite forged admin args.jwtPayload
+			const unauthRes = await handler({
+				jwtPayload: {
+					sub: "admin-user",
+					scope: "nogoo9:admin",
+					realm_access: { roles: ["admin"] },
+				},
+			});
+			expect(unauthRes.isError).toBe(true);
+			expect(unauthRes.message).toContain("Unauthorized: jwtPayload required");
+			expect(listSpy).not.toHaveBeenCalled();
+
+			// Non-admin store -> forged admin args.jwtPayload still filters by store user
+			await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "regular-user",
+						scope: "nogoo9:read",
+						realm_access: { roles: ["viewer"] },
+					},
+				},
+				() =>
+					handler({
+						jwtPayload: {
+							sub: "admin-user",
+							scope: "nogoo9:admin",
+							realm_access: { roles: ["admin"] },
+						},
+					}),
+			);
+			expect(listSpy).toHaveBeenCalledTimes(1);
+			expect((listSpy.mock.calls[0] as any)[0].labelSelector).toBe(
+				"nogoo9/type=workspace,nogoo9/user-sub=regular-user",
+			);
+		});
+
+		test("rejects reserved app and nogoo9/* labels via labels, spec.labels, and topLevelOverrides.labels", async () => {
+			const createSpy = spyOn(coreApi, "createNamespacedPod");
+			const listSpy = spyOn(coreApi, "listNamespacedPod");
+			const handler = registeredTools.get("spawn_workspace")!;
+			const ctx = {
+				jwtPayload: {
+					sub: "user-1",
+					scope: "nogoo9:write",
+					realm_access: { roles: ["user"] },
+				},
+			};
+
+			const res1 = await requestContextStore.run(ctx, () =>
+				handler({
+					id: "ws-safe-1",
+					spec: { containers: [{ name: "a", image: "node" }] },
+					labels: { app: "nogoo9-mcp" },
+				}),
+			);
+			expect(res1.isError).toBe(true);
+			expect(res1.message).toContain("Reserved pod label 'app'");
+
+			const res2 = await requestContextStore.run(ctx, () =>
+				handler({
+					id: "ws-safe-2",
+					spec: {
+						containers: [{ name: "a", image: "node" }],
+						labels: { "nogoo9/type": "other" },
+					},
+				}),
+			);
+			expect(res2.isError).toBe(true);
+			expect(res2.message).toContain("Reserved pod label 'nogoo9/type'");
+
+			const res3 = await requestContextStore.run(ctx, () =>
+				handler({
+					id: "ws-safe-3",
+					spec: { containers: [{ name: "a", image: "node" }] },
+					topLevelOverrides: {
+						labels: { "nogoo9/user-sub": "other-user" },
+					},
+				}),
+			);
+			expect(res3.isError).toBe(true);
+			expect(res3.message).toContain("Reserved pod label 'nogoo9/user-sub'");
+			expect(listSpy).not.toHaveBeenCalled();
+			expect(createSpy).not.toHaveBeenCalled();
+		});
+
+		test("rejects invalid workspace IDs across all 6 workspace-ID handlers before K8s calls", async () => {
+			const listSpy = spyOn(coreApi, "listNamespacedPod");
+			const ctx = {
+				jwtPayload: {
+					sub: "user-1",
+					scope: "nogoo9:write",
+					realm_access: { roles: ["user"] },
+				},
+			};
+			const invalidIds = ["bad,id=1", "../evil", "bad.dot", ""];
+
+			const directRunAgent = runAgentInWorkspaceHandler(k8sContext);
+			for (const toolName of [
+				"spawn_workspace",
+				"stop_workspace",
+				"get_workspace",
+				"get_workspace_events",
+				"upgrade_workspace",
+				"run_agent_in_workspace",
+			]) {
+				const handler =
+					toolName === "run_agent_in_workspace"
+						? directRunAgent
+						: registeredTools.get(toolName)!;
+				for (const badId of invalidIds) {
+					const extra =
+						toolName === "spawn_workspace"
+							? { spec: { containers: [{ name: "a", image: "node" }] } }
+							: toolName === "run_agent_in_workspace"
+								? { command: ["echo", "hi"] }
+								: {};
+					const res = await requestContextStore.run(ctx, () =>
+						handler({ id: badId, ...extra }),
+					);
+					expect(res.isError).toBe(true);
+					expect(res.message).toContain("Invalid workspace ID");
+				}
+			}
+			expect(listSpy).not.toHaveBeenCalled();
+		});
+
+		test("rejects invalid targetUserSub in spawn_workspace", async () => {
+			const createSpy = spyOn(coreApi, "createNamespacedPod");
+			const handler = registeredTools.get("spawn_workspace")!;
+			const adminCtx = {
+				jwtPayload: {
+					sub: "admin-user",
+					scope: "nogoo9:admin",
+					realm_access: { roles: ["admin"] },
+				},
+			};
+
+			for (const badSub of ["alice@corp.com", "auth0|123", "a".repeat(64)]) {
+				const res = await requestContextStore.run(adminCtx, () =>
+					handler({
+						id: "ws-1",
+						userSub: badSub,
+						spec: { containers: [{ name: "a", image: "node" }] },
+					}),
+				);
+				expect(res.isError).toBe(true);
+				expect(res.message).toContain("Kubernetes label value");
+			}
+			expect(createSpy).not.toHaveBeenCalled();
+		});
+
+		test("normalizes uppercase/underscore userSub to DNS-1123 podName and provisions ServiceAccount only when iam-role-arn is set", async () => {
+			spyOn(coreApi, "listNamespacedPod").mockResolvedValue({
+				items: [],
+			} as any);
+			const saSpy = spyOn(
+				coreApi,
+				"createNamespacedServiceAccount",
+			).mockResolvedValue({} as any);
+			const podSpy = spyOn(coreApi, "createNamespacedPod").mockImplementation(
+				async (args: any) => ({ body: args.body }),
+			);
+
+			const handler = registeredTools.get("spawn_workspace")!;
+			const ctx = {
+				jwtPayload: {
+					sub: "Alice_Dev",
+					scope: "nogoo9:write",
+					realm_access: { roles: ["user"] },
+				},
+			};
+
+			// 1. Without iam-role-arn annotation -> NO ServiceAccount created
+			const resNoRole = await requestContextStore.run(ctx, () =>
+				handler({
+					id: "WS_One",
+					spec: { containers: [{ name: "agent", image: "node" }] },
+				}),
+			);
+			expect(resNoRole.isError).toBeUndefined();
+			expect(saSpy).not.toHaveBeenCalled();
+			const podName1 = (podSpy.mock.calls[0] as any)[0].body.metadata.name;
+			expect(podName1.length).toBeLessThanOrEqual(63);
+			expect(podName1).toMatch(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/);
+
+			// 2. With iam-role-arn annotation -> ServiceAccount created with roleArn (4th) & userSub (5th)
+			const resWithRole = await requestContextStore.run(ctx, () =>
+				handler({
+					id: "ws-iam",
+					spec: { containers: [{ name: "agent", image: "node" }] },
+					annotations: {
+						[ANNOTATION_KEYS.IAM_ROLE_ARN]: "arn:aws:iam::123456789012:role/ws",
+					},
+				}),
+			);
+			expect(resWithRole.isError).toBeUndefined();
+			expect(saSpy).toHaveBeenCalledTimes(1);
+			const saBody = (saSpy.mock.calls[0] as any)[0].body;
+			expect(saBody.metadata.annotations["eks.amazonaws.com/role-arn"]).toBe(
+				"arn:aws:iam::123456789012:role/ws",
+			);
+			expect(saBody.metadata.annotations[ANNOTATION_KEYS.USER_SUB]).toBe(
+				"Alice_Dev",
+			);
+			expect(saBody.metadata.labels[ANNOTATION_KEYS.USER_SUB]).toBe(
+				"Alice_Dev",
+			);
 		});
 	});
 });

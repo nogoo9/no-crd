@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { errorResult } from "./errors.js";
 import {
+	assertNoReservedPodLabels,
 	createPodFromArgs,
 	podToSummary,
 	provisionServiceAccount,
@@ -190,6 +191,54 @@ describe("provisionServiceAccount", () => {
 			),
 		).rejects.toEqual(error);
 		expect(mockCreate).toHaveBeenCalledTimes(1);
+	});
+
+	test("omits EKS annotation when roleArn is omitted and normalizes long workspaceId", async () => {
+		const mockCreate = spyOn(
+			coreApi,
+			"createNamespacedServiceAccount",
+		).mockResolvedValue({} as any);
+
+		const longId = `Upper_${"a".repeat(70)}`;
+		const result = await provisionServiceAccount(
+			coreApi,
+			"nogoo9",
+			longId,
+			undefined,
+			"alice",
+		);
+
+		expect(result.length).toBeLessThanOrEqual(63);
+		expect(result).toMatch(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/);
+		const body = (mockCreate.mock.calls[0][0] as any).body;
+		expect(
+			body.metadata.annotations["eks.amazonaws.com/role-arn"],
+		).toBeUndefined();
+		expect(body.metadata.annotations["nogoo9/user-sub"]).toBe("alice");
+	});
+});
+
+describe("assertNoReservedPodLabels", () => {
+	test("allows safe caller labels", () => {
+		expect(() =>
+			assertNoReservedPodLabels({
+				team: "core",
+				"app.kubernetes.io/part-of": "x",
+			}),
+		).not.toThrow();
+		expect(() => assertNoReservedPodLabels(undefined)).not.toThrow();
+	});
+
+	test("rejects app and nogoo9/* labels including null patch deletions", () => {
+		expect(() => assertNoReservedPodLabels({ app: "nogoo9-mcp" })).toThrow(
+			/Reserved pod label 'app'/,
+		);
+		expect(() =>
+			assertNoReservedPodLabels({ "nogoo9/type": "workspace" }),
+		).toThrow(/Reserved pod label 'nogoo9\/type'/);
+		expect(() =>
+			assertNoReservedPodLabels({ "nogoo9/user-sub": null }),
+		).toThrow(/Reserved pod label 'nogoo9\/user-sub'/);
 	});
 });
 

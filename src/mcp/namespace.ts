@@ -14,6 +14,15 @@ import { APP_VERSION } from "~/version.js";
 
 const logger = getLogger(["nogoo9", "mcp-namespace"]);
 
+function resolveActiveJwt(
+	jwtPayload: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	const store = requestContextStore.getStore();
+	return config.auth.enabled
+		? store?.jwtPayload
+		: jwtPayload || store?.jwtPayload;
+}
+
 const APP_URI = "ui://nogoo9/app";
 
 export const CurrentNamespaceOutputSchema = z.object({
@@ -91,8 +100,7 @@ export function registerNamespaceTools(
 		},
 		async ({ jwtPayload }) => {
 			const authEnabled = config.auth.enabled;
-			const store = requestContextStore.getStore();
-			const activeJwtPayload = jwtPayload || store?.jwtPayload;
+			const activeJwtPayload = resolveActiveJwt(jwtPayload);
 			if (authEnabled) {
 				if (!activeJwtPayload) {
 					const err = new Error("Unauthorized: jwtPayload required");
@@ -147,8 +155,7 @@ export function registerNamespaceTools(
 		}> => {
 			try {
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				if (authEnabled) {
 					if (!activeJwtPayload) {
 						throw new Error("Unauthorized: jwtPayload required");
@@ -227,8 +234,7 @@ export function registerNamespaceTools(
 		},
 		async ({ jwtPayload }) => {
 			const authEnabled = config.auth.enabled;
-			const store = requestContextStore.getStore();
-			const activeJwtPayload = jwtPayload || store?.jwtPayload;
+			const activeJwtPayload = resolveActiveJwt(jwtPayload);
 
 			let isAdmin = false;
 			if (authEnabled && activeJwtPayload) {

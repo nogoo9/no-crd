@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as extApps from "@modelcontextprotocol/ext-apps/server";
 import { ANNOTATION_KEYS } from "~/config/index.js";
+import { requestContextStore } from "~/k8s/index.js";
 
 const registeredTools = new Map<string, (...args: any[]) => any>();
 
@@ -163,15 +164,20 @@ describe("Templates MCP Tools", () => {
 		} as any);
 
 		const handler = registeredTools.get("create_pod_from_template")!;
-		const result = await handler({
-			templateRef: "tmpl-test",
-			name: "ws-pod",
-			namespace: "default",
-			jwtPayload: {
-				sub: "alice-123",
-				realm_access: { roles: ["user"] },
+		const result = await requestContextStore.run(
+			{
+				jwtPayload: {
+					sub: "alice-123",
+					realm_access: { roles: ["user"] },
+				},
 			},
-		});
+			() =>
+				handler({
+					templateRef: "tmpl-test",
+					name: "ws-pod",
+					namespace: "nogoo9",
+				}),
+		);
 
 		expect(result.isError).toBeUndefined();
 		expect(createSpy).toHaveBeenCalledTimes(1);
@@ -180,6 +186,15 @@ describe("Templates MCP Tools", () => {
 			"echo",
 			"alice-123",
 		]);
+		expect(firstCall[0].body.metadata.labels[ANNOTATION_KEYS.MANAGED_BY]).toBe(
+			"nogoo9-spawner",
+		);
+		expect(firstCall[0].body.metadata.labels[ANNOTATION_KEYS.USER_SUB]).toBe(
+			"alice-123",
+		);
+		expect(
+			firstCall[0].body.metadata.annotations[ANNOTATION_KEYS.USER_SUB],
+		).toBe("alice-123");
 
 		readSpy.mockRestore();
 		createSpy.mockRestore();
@@ -219,15 +234,20 @@ spec:
 			const createSpy = spyOn(coreApi, "createNamespacedConfigMap");
 
 			const handler = registeredTools.get("create_template")!;
-			const result = await handler({
-				name: "custom-tmpl",
-				namespace: "default",
-				spec: { containers: [{ name: "agent", image: "node" }] },
-				jwtPayload: {
-					sub: "creator-123",
-					realm_access: { roles: ["user"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "creator-123",
+						realm_access: { roles: ["user"] },
+					},
 				},
-			});
+				() =>
+					handler({
+						name: "custom-tmpl",
+						namespace: "nogoo9",
+						spec: { containers: [{ name: "agent", image: "node" }] },
+					}),
+			);
 
 			expect(result.isError).toBeUndefined();
 			expect(createSpy).toHaveBeenCalledTimes(1);
@@ -270,15 +290,20 @@ spec:
 			);
 
 			const handler = registeredTools.get("update_template")!;
-			const result = await handler({
-				name: "custom-tmpl",
-				namespace: "default",
-				spec: { containers: [] },
-				jwtPayload: {
-					sub: "stranger-456",
-					realm_access: { roles: ["user"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "stranger-456",
+						realm_access: { roles: ["user"] },
+					},
 				},
-			});
+				() =>
+					handler({
+						name: "custom-tmpl",
+						namespace: "nogoo9",
+						spec: { containers: [] },
+					}),
+			);
 
 			expect(result.isError).toBe(true);
 			expect(result.message).toContain("You are not the creator of template");
@@ -301,15 +326,20 @@ spec:
 			const replaceSpy = spyOn(coreApi, "replaceNamespacedConfigMap");
 
 			const handler = registeredTools.get("update_template")!;
-			const result = await handler({
-				name: "custom-tmpl",
-				namespace: "default",
-				spec: { containers: [] },
-				jwtPayload: {
-					sub: "creator-123",
-					realm_access: { roles: ["user"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "creator-123",
+						realm_access: { roles: ["user"] },
+					},
 				},
-			});
+				() =>
+					handler({
+						name: "custom-tmpl",
+						namespace: "nogoo9",
+						spec: { containers: [] },
+					}),
+			);
 
 			expect(result.isError).toBeUndefined();
 			expect(replaceSpy).toHaveBeenCalledTimes(1);
@@ -332,15 +362,21 @@ spec:
 			const replaceSpy = spyOn(coreApi, "replaceNamespacedConfigMap");
 
 			const handler = registeredTools.get("update_template")!;
-			const result = await handler({
-				name: "custom-tmpl",
-				namespace: "default",
-				spec: { containers: [] },
-				jwtPayload: {
-					sub: "admin-user",
-					realm_access: { roles: ["admin"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "admin-user",
+						scope: "nogoo9:admin",
+						realm_access: { roles: ["admin"] },
+					},
 				},
-			});
+				() =>
+					handler({
+						name: "custom-tmpl",
+						namespace: "nogoo9",
+						spec: { containers: [] },
+					}),
+			);
 
 			expect(result.isError).toBeUndefined();
 			expect(replaceSpy).toHaveBeenCalledTimes(1);
@@ -374,14 +410,19 @@ spec:
 			);
 
 			const handler = registeredTools.get("delete_template")!;
-			const result = await handler({
-				name: "custom-tmpl",
-				namespace: "default",
-				jwtPayload: {
-					sub: "stranger-456",
-					realm_access: { roles: ["user"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "stranger-456",
+						realm_access: { roles: ["user"] },
+					},
 				},
-			});
+				() =>
+					handler({
+						name: "custom-tmpl",
+						namespace: "nogoo9",
+					}),
+			);
 
 			expect(result.isError).toBe(true);
 			expect(result.message).toContain("You are not the creator of template");
@@ -404,14 +445,19 @@ spec:
 			const deleteSpy = spyOn(coreApi, "deleteNamespacedConfigMap");
 
 			const handler = registeredTools.get("delete_template")!;
-			const result = await handler({
-				name: "custom-tmpl",
-				namespace: "default",
-				jwtPayload: {
-					sub: "creator-123",
-					realm_access: { roles: ["user"] },
+			const result = await requestContextStore.run(
+				{
+					jwtPayload: {
+						sub: "creator-123",
+						realm_access: { roles: ["user"] },
+					},
 				},
-			});
+				() =>
+					handler({
+						name: "custom-tmpl",
+						namespace: "nogoo9",
+					}),
+			);
 
 			expect(result.isError).toBeUndefined();
 			expect(deleteSpy).toHaveBeenCalledTimes(1);
@@ -460,6 +506,73 @@ spec:
 			expect(getResult.structuredContent.allowedScopes).toEqual([
 				"nogoo9:write",
 			]);
+		});
+	});
+
+	describe("security hardening: context isolation, reserved labels, & InvalidUserIdentityError", () => {
+		test("ignores forged args.jwtPayload when AUTH_ENABLED=true", async () => {
+			process.env.AUTH_ENABLED = "true";
+			const handler = registeredTools.get("create_template")!;
+
+			const result = await handler({
+				name: "forged-tmpl",
+				namespace: "nogoo9",
+				spec: { containers: [{ name: "agent", image: "node" }] },
+				jwtPayload: {
+					sub: "attacker",
+					scope: "nogoo9:admin",
+					realm_access: { roles: ["admin"] },
+				},
+			});
+			expect(result.isError).toBe(true);
+			expect(result.message).toContain("Unauthorized: jwtPayload required");
+		});
+
+		test("create_pod_from_template rejects reserved labels in topLevelOverrides.labels", async () => {
+			process.env.AUTH_ENABLED = "true";
+			const createSpy = spyOn(coreApi, "createNamespacedPod");
+			const handler = registeredTools.get("create_pod_from_template")!;
+
+			const result = await requestContextStore.run(
+				{ jwtPayload: { sub: "alice-123", scope: "nogoo9:write" } },
+				() =>
+					handler({
+						templateRef: "tmpl-test",
+						name: "ws-pod",
+						topLevelOverrides: {
+							labels: { "nogoo9/type": "workspace" },
+						},
+					}),
+			);
+			expect(result.isError).toBe(true);
+			expect(result.message).toContain("Reserved pod label 'nogoo9/type'");
+			expect(createSpy).not.toHaveBeenCalled();
+		});
+
+		test("create_pod_from_template propagates InvalidUserIdentityError instead of falling back to guest", async () => {
+			process.env.AUTH_ENABLED = "true";
+			spyOn(coreApi, "readNamespacedConfigMap" as any).mockResolvedValue({
+				metadata: { name: "tmpl-test" },
+				data: {
+					spec: JSON.stringify({
+						containers: [{ name: "app", image: "node:latest" }],
+					}),
+				},
+			} as any);
+			const createSpy = spyOn(coreApi, "createNamespacedPod");
+			const handler = registeredTools.get("create_pod_from_template")!;
+
+			const result = await requestContextStore.run(
+				{ jwtPayload: { sub: "alice@corp.com", scope: "nogoo9:write" } },
+				() =>
+					handler({
+						templateRef: "tmpl-test",
+						name: "ws-pod",
+					}),
+			);
+			expect(result.isError).toBe(true);
+			expect(result.message).toContain("Kubernetes label value");
+			expect(createSpy).not.toHaveBeenCalled();
 		});
 	});
 });

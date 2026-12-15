@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import {
+	buildOAuthProtectedResourceMetadata,
 	CORS_HEADERS,
 	getBasePrefix,
 	getCorsHeaders,
@@ -40,7 +41,7 @@ describe("Server Helpers", () => {
 	});
 
 	describe("getRequestHostAndProto", () => {
-		test("extracts host and proto from headers or request fields", () => {
+		test("ignores spoofed X-Forwarded-* headers when trustProxy is disabled", () => {
 			const req1 = {
 				headers: {
 					host: "example.com",
@@ -52,15 +53,30 @@ describe("Server Helpers", () => {
 				proto: "https",
 			});
 
-			const req2 = {
+			const reqSpoofed = {
 				headers: {
-					"x-forwarded-host": "forwarded.com",
+					"x-forwarded-host": "evil.attacker",
 					"x-forwarded-proto": "https",
+					host: "internal.local:3000",
+				},
+				protocol: "http",
+				server: { initialConfig: { trustProxy: false } },
+			};
+			expect(getRequestHostAndProto(reqSpoofed)).toEqual({
+				host: "internal.local:3000",
+				proto: "http",
+			});
+
+			const reqTrusted = {
+				headers: {
+					"x-forwarded-host": "forwarded.com , proxy.internal",
+					"x-forwarded-proto": "https, http",
 					host: "original.com",
 				},
 				protocol: "http",
+				server: { initialConfig: { trustProxy: true } },
 			};
-			expect(getRequestHostAndProto(req2)).toEqual({
+			expect(getRequestHostAndProto(reqTrusted)).toEqual({
 				host: "forwarded.com",
 				proto: "https",
 			});
@@ -82,6 +98,19 @@ describe("Server Helpers", () => {
 				host: "localhost",
 				proto: "https",
 			});
+		});
+
+		test("buildOAuthProtectedResourceMetadata uses request host/proto and suffix", () => {
+			const meta = buildOAuthProtectedResourceMetadata(
+				{
+					headers: { host: "mcp.example.com" },
+					protocol: "https",
+					server: { initialConfig: { trustProxy: false } },
+				},
+				"/mcp",
+			);
+			expect(meta.resource).toBe("https://mcp.example.com/mcp");
+			expect(meta.bearer_methods_supported).toEqual(["header"]);
 		});
 	});
 
@@ -124,6 +153,15 @@ describe("Server Helpers", () => {
 			expect(headers["Access-Control-Allow-Methods"]).toBe("GET, PUT");
 			expect(headers["Access-Control-Allow-Credentials"]).toBe("true");
 			expect(headers["Access-Control-Max-Age"]).toBe("3600");
+		});
+
+		test("getCorsHeaders omits Access-Control-Allow-Credentials when origin is wildcard", () => {
+			process.env.CORS_ALLOWED_ORIGIN = "*";
+			process.env.CORS_ALLOW_CREDENTIALS = "true";
+
+			const headers = getCorsHeaders();
+			expect(headers["Access-Control-Allow-Origin"]).toBe("*");
+			expect(headers["Access-Control-Allow-Credentials"]).toBeUndefined();
 		});
 
 		test("CORS_HEADERS Proxy accesses properties dynamically", () => {
@@ -196,9 +234,23 @@ describe("Server Helpers", () => {
 				const contentNonexistent = readThemeCssFile(tempDir, "nonexistent");
 				expect(contentNonexistent).toBeNull();
 
-				// Path traversal checks
+				// Path traversal and sibling-prefix bypass checks
 				const contentTraversal = readThemeCssFile(tempDir, "../package.json");
 				expect(contentTraversal).toBeNull();
+
+				const evilSiblingDir = `${tempDir}-evil`;
+				fs.mkdirSync(evilSiblingDir, { recursive: true });
+				try {
+					fs.writeFileSync(
+						path.join(evilSiblingDir, "leak.css"),
+						"body { color: black; }",
+					);
+					expect(
+						readThemeCssFile(tempDir, "../test-helpers-themes-temp-evil/leak"),
+					).toBeNull();
+				} finally {
+					fs.rmSync(evilSiblingDir, { recursive: true, force: true });
+				}
 			} finally {
 				try {
 					fs.rmSync(tempDir, { recursive: true, force: true });

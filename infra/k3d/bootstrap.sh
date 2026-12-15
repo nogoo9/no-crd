@@ -87,13 +87,14 @@ kubectl apply -f "$SCRIPT_DIR/manifests/mcp/"
 
 echo "==> Forcing rollout restart of MCP server deployment..."
 kubectl -n nogoo9 rollout restart deployment/nogoo-mcp
+kubectl -n nogoo9 rollout status deployment/nogoo-mcp --timeout=120s
 
 echo ""
 echo "Cluster ready!"
 echo "  Context:        k3d-nogoo-dev"
 echo "  Registry:       nogoo9-registry.localhost:5001"
 echo "  HTTP:           http://localhost:8080"
-echo "  MCP Server:     http://localhost:8080/mcp"
+echo "  MCP Server:     http://localhost:8080/nocr/mcp"
 echo "  Keycloak:       http://localhost:8080/auth"
 echo ""
 kubectl get nodes

@@ -1,25 +1,84 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { getLogger } from "@logtape/logtape";
 import type { FastifyRequest } from "fastify";
 import { config } from "~/config/index.js";
+
+const logger = getLogger(["nogoo9", "server"]);
+let warnedWildcardCorsCredentials = false;
 
 export function getBasePrefix(): string {
 	const raw = config.server.baseUrl;
 	return raw ? (raw.startsWith("/") ? "" : "/") + raw.replace(/\/$/, "") : "";
 }
 
+function firstHeaderValue(raw: unknown): string | undefined {
+	if (Array.isArray(raw)) {
+		return firstHeaderValue(raw[0]);
+	}
+	if (typeof raw !== "string") return undefined;
+	const first = raw.split(",")[0]?.trim();
+	return first || undefined;
+}
+
 export function getRequestHostAndProto(request: FastifyRequest | any) {
-	const host =
-		(request.headers["x-forwarded-host"] as string) ||
-		request.headers.host ||
-		"localhost";
-	let proto =
-		(request.headers["x-forwarded-proto"] as string) ||
-		request.protocol ||
-		"http";
+	const trustProxy = Boolean(
+		(
+			request?.server as
+				| {
+						trustProxyConfig?: unknown;
+						initialConfig?: { trustProxy?: unknown };
+				  }
+				| undefined
+		)?.trustProxyConfig ??
+			(
+				request?.server as
+					| { initialConfig?: { trustProxy?: unknown } }
+					| undefined
+			)?.initialConfig?.trustProxy,
+	);
+	const host = trustProxy
+		? firstHeaderValue(request?.headers?.["x-forwarded-host"]) ||
+			firstHeaderValue(request?.headers?.host) ||
+			"localhost"
+		: firstHeaderValue(request?.headers?.host) || "localhost";
+	let proto = trustProxy
+		? firstHeaderValue(request?.headers?.["x-forwarded-proto"]) ||
+			request?.protocol ||
+			"http"
+		: request?.protocol || "http";
 	if (proto === "ws") proto = "http";
 	if (proto === "wss") proto = "https";
 	return { host, proto };
+}
+
+/**
+ * Builds the RFC 9728 OAuth Protected Resource metadata payload for a resource path suffix.
+ */
+export function buildOAuthProtectedResourceMetadata(
+	request: FastifyRequest | any,
+	resourcePathSuffix: string,
+) {
+	const { host, proto } = getRequestHostAndProto(request);
+	const resourceUrl = `${proto}://${host}${resourcePathSuffix}`;
+	const authIssuer = config.auth.issuer;
+	const scopesSupported = new Set<string>();
+	if (config.auth.requiredReadScope) {
+		scopesSupported.add(config.auth.requiredReadScope);
+	}
+	if (config.auth.requiredWriteScope) {
+		scopesSupported.add(config.auth.requiredWriteScope);
+	}
+	if (scopesSupported.size === 0) {
+		scopesSupported.add("mcp");
+	}
+	return {
+		resource: resourceUrl,
+		authorization_servers: authIssuer ? [authIssuer] : [],
+		scopes_supported: Array.from(scopesSupported),
+		bearer_methods_supported: ["header"],
+	};
 }
 
 export function getCorsHeaders(): Record<string, string> {
@@ -29,7 +88,16 @@ export function getCorsHeaders(): Record<string, string> {
 		"Access-Control-Allow-Headers": config.cors.headers,
 	};
 	if (config.cors.credentials) {
-		headers["Access-Control-Allow-Credentials"] = "true";
+		if (config.cors.origin === "*") {
+			if (!warnedWildcardCorsCredentials) {
+				warnedWildcardCorsCredentials = true;
+				logger.warn(
+					"CORS_ALLOW_CREDENTIALS=true is incompatible with wildcard CORS_ALLOWED_ORIGIN='*'; omitting Access-Control-Allow-Credentials.",
+				);
+			}
+		} else {
+			headers["Access-Control-Allow-Credentials"] = "true";
+		}
 	}
 	if (config.cors.exposedHeaders) {
 		headers["Access-Control-Expose-Headers"] = config.cors.exposedHeaders;
@@ -100,30 +168,43 @@ export function scanThemeDir(
 
 /** Reads a CSS theme file from a directory with path traversal protection. */
 export function readThemeCssFile(dir: string, id: string): string | null {
-	const resolved = path.normalize(
-		path.isAbsolute(dir) ? dir : path.join(process.cwd(), dir),
-	);
-	const filePath = path.normalize(path.join(resolved, `${id}.css`));
-	if (!filePath.startsWith(resolved)) return null;
+	if (
+		!id ||
+		id.includes("/") ||
+		id.includes("\\") ||
+		id.includes("..") ||
+		id.includes("\0")
+	) {
+		return null;
+	}
+	const resolvedBaseDir = path.resolve(dir);
+	const filePath = path.resolve(resolvedBaseDir, `${id}.css`);
+	const rel = path.relative(resolvedBaseDir, filePath);
+	if (
+		!filePath.startsWith(resolvedBaseDir + path.sep) ||
+		rel.startsWith("..") ||
+		path.isAbsolute(rel)
+	) {
+		return null;
+	}
 	if (!fs.existsSync(filePath)) return null;
 	return fs.readFileSync(filePath, "utf-8");
 }
 
 /**
- * Generates a UUID v7 compliant string.
+ * Generates a UUID v7 compliant string using cryptographically secure random bytes.
  *
  * @returns A UUID v7 string representation.
  */
 export function uuidv7(): string {
 	const now = Date.now();
 	const tsHex = now.toString(16).padStart(12, "0");
-	const randA = Math.floor(Math.random() * 0x1000);
+	const rand = randomBytes(10);
+	const randA = ((rand[0]! << 8) | rand[1]!) & 0x0fff;
 	const randAHex = randA.toString(16).padStart(3, "0");
-	const varDigit = (0x8 | Math.floor(Math.random() * 4)).toString(16);
-	let randB = varDigit;
-	for (let i = 0; i < 15; i++) {
-		randB += Math.floor(Math.random() * 16).toString(16);
-	}
+	const randBBytes = Buffer.from(rand.subarray(2, 10));
+	randBBytes[0] = 0x80 | (randBBytes[0]! & 0x3f);
+	const randB = randBBytes.toString("hex");
 	const part1 = tsHex.substring(0, 8);
 	const part2 = tsHex.substring(8, 12);
 	const part3 = `7${randAHex}`;

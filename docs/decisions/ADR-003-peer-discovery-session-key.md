@@ -19,18 +19,19 @@ Constraints:
 Implement a **peer discovery** mechanism as step 3 in the key resolution cascade (after k8s Secret attempt, before in-memory fallback).
 
 ### How it works
-1. The server exposes `GET /internal/session-key` on the existing Fastify server
-2. When a new pod starts and needs a key, it uses the existing `listNamespacedPod` RBAC to find sibling pods. The label selector is derived dynamically from the pod's own `app` label (falling back to `app=nogoo9-mcp` if introspection fails), so it works with custom deployment names.
+1. When neither env vars (`PROXY_SESSION_SECRET`/`JWT_SECRET`) nor the Kubernetes `Secret` resolve the key, the server binds a dedicated pod-internal Fastify listener (`INTERNAL_PORT`, default `3001`) exposing only `GET /internal/session-key` (omitted from `PORT`, Service, and Ingress)
+2. When a new pod starts and needs a key, it uses the existing `listNamespacedPod` RBAC to find sibling controller pods (excluding spawned workspace pods tagged with `nogoo9/type=workspace` or `nogoo9/managed-by=nogoo9-spawner`). The label selector is derived dynamically from the pod's own `app` label (falling back to `app=nogoo9-mcp` if introspection fails), so it works with custom deployment names.
 3. Pods are sorted by `creationTimestamp` (then name for deterministic tiebreak). The **oldest active pod** is the leader.
-4. If this pod _is_ the oldest (or the only one), it generates a random key and serves it to future peers
-5. If this pod is _not_ the oldest, it queries each older peer's pod IP for the key via `GET http://<podIP>:<port>/internal/session-key`
+4. Once the oldest controller pod generates a key — or a follower adopts one — it serves `/internal/session-key` on `INTERNAL_PORT` for future peers
+5. If this pod is _not_ the oldest, it queries each older peer's pod IP for the key via `GET http://<podIP>:<INTERNAL_PORT>/internal/session-key`
 6. If any older peer responds, it adopts that key
 7. If no older peer responds, it retries with a configurable delay (`PEER_DISCOVERY_DELAY_MS`, default 500ms) up to a configurable number of attempts (`PEER_DISCOVERY_RETRIES`, default 30)
 
 ### Security
-- The internal endpoint is **cluster-internal only** — not exposed via Ingress (Ingress rules only match `/mcp`, `/route`, etc.)
-- Requires `X-Nogoo9-Internal` header with a value derived from the pod's namespace (lightweight guard against accidental external access)
-- Excluded from standard auth middleware (pod-to-pod communication)
+- **Dedicated Internal Port**: Bound only on `INTERNAL_PORT` (`3001`), never mounted on the public Fastify app (`PORT`) and excluded from Service/Ingress definitions. Disabled entirely when env or K8s Secret provides the key.
+- **Constant-Time Secret Check**: Requires `X-Nogoo9-Internal` matching the active namespace using `crypto.timingSafeEqual`.
+- **Proxy Header Rejection**: Rejects requests carrying `Forwarded`, `Via`, `X-Real-IP`, or `X-Forwarded-*` headers (`403`).
+- **Active Sibling Controller IP Allowlist**: Verifies the caller's socket IP belongs to an active non-workspace sibling pod (`15s` cache TTL, `2s` miss refresh), blocking workspace pods from querying `INTERNAL_PORT`.
 
 ### Convergence
 - **Single pod restart**: Queries older peers → adopts existing key → no disruption
@@ -78,3 +79,4 @@ Implement a **peer discovery** mechanism as step 3 in the key resolution cascade
 | Date | Change |
 |------|--------|
 | 2026-06-13 | Updated to document the actual deterministic leader-follower election protocol (oldest-pod-wins with creationTimestamp + name tiebreak). Added dynamic label selector derivation from pod's own `app` label. Added configurable retry parameters (`PEER_DISCOVERY_DELAY_MS`, `PEER_DISCOVERY_RETRIES`). Added leader failure convergence scenario. Fixed step numbering to align with ADR-002's corrected 4-step cascade. |
+| 2026-12-11 | Isolated `/internal/session-key` onto a dedicated pod-internal listener (`INTERNAL_PORT`, default `3001`) only when env/Secret key resolution is inactive, bound on followers too for leader restarts, excluded spawned workspace pods, added proxy-header rejection (`403`), sibling controller IP verification (`403`), and `timingSafeEqual` namespace validation. |

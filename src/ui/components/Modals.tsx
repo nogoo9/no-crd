@@ -11,7 +11,12 @@ import type {
 	TokenSettingsModalProps,
 	WorkspacePreviewModalProps,
 } from "~/ui/types.js";
-import { decodeJwt, generateRandomString, jsonToYaml } from "~/ui/utils.js";
+import {
+	decodeJwt,
+	generateRandomString,
+	getValueByJsonPath,
+	jsonToYaml,
+} from "~/ui/utils.js";
 
 export function TokenSettingsModal({
 	activeToken,
@@ -950,6 +955,23 @@ export function SystemInfoModal({
 	onClose,
 }: SystemInfoModalProps) {
 	const decoded = activeToken ? decodeJwt(activeToken) : null;
+	const oauthCfg =
+		(typeof window !== "undefined" && (window as any).__NOCR_OAUTH_CONFIG__) ||
+		{};
+	const subPath = oauthCfg.subJsonPath || "$.sub";
+	const rolesPath = oauthCfg.rolesJsonPath || "$.realm_access.roles";
+	const scopePath = oauthCfg.scopeJsonPath || "$.scope";
+	const extractedSub = decoded
+		? (getValueByJsonPath(decoded, subPath) ?? decoded.sub ?? "N/A")
+		: "N/A";
+	const extractedRoles = decoded
+		? (getValueByJsonPath(decoded, rolesPath) ??
+			(rolesPath === "$.realm_access.roles" ? decoded.roles : undefined))
+		: undefined;
+	const extractedScopes = decoded
+		? (getValueByJsonPath(decoded, scopePath) ??
+			(scopePath === "$.scope" ? decoded.scp : undefined))
+		: undefined;
 	const clientName = "nogoo9-pod-manager";
 	const clientVersion = "0.8.1";
 
@@ -1086,7 +1108,7 @@ export function SystemInfoModal({
 										Subject (ID):
 									</span>
 									<span className="col-span-2 text-[var(--ink)] break-all">
-										{decoded.sub || decoded.custom_user_id || "N/A"}
+										{String(extractedSub)}
 									</span>
 								</div>
 								<div className="grid grid-cols-3 gap-2 border-b border-[var(--line)] pb-2">
@@ -1100,12 +1122,10 @@ export function SystemInfoModal({
 										Roles / Scopes:
 									</span>
 									<span className="col-span-2 text-[var(--ink)] whitespace-pre-wrap break-all">
-										{JSON.stringify(
-											decoded.custom_roles ||
-												decoded.roles ||
-												decoded.scope ||
-												"N/A",
-										)}
+										{JSON.stringify({
+											roles: extractedRoles ?? [],
+											scopes: extractedScopes ?? "",
+										})}
 									</span>
 								</div>
 								<div className="grid grid-cols-3 gap-2 pb-1">

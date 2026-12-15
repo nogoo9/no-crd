@@ -1,6 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { getLogger } from "@logtape/logtape";
-import { JSONPath } from "jsonpath-plus";
+import {
+	extractUserIdentity,
+	extractUserRoles,
+	extractUserScopes,
+	InvalidUserIdentityError,
+} from "~/auth/index.js";
 import { ANNOTATION_KEYS, config } from "~/config/index.js";
 
 const logger = getLogger(["nogoo9", "k8s-auth"]);
@@ -9,9 +14,7 @@ export const requestContextStore = new AsyncLocalStorage<{
 	jwtPayload?: any;
 }>();
 
-import { extractUserIdentity } from "~/auth/index.js";
-
-export { extractUserIdentity };
+export { extractUserIdentity, InvalidUserIdentityError };
 
 /**
  * Base64url decode a string.
@@ -58,23 +61,69 @@ export function base64urlDecodeToBuffer(str: string): Uint8Array {
 
 interface JWK {
 	kty: string;
-	kid: string;
+	kid?: string;
 	alg?: string;
+	crv?: string;
 	[key: string]: any;
 }
 
 let jwksCache: JWK[] = [];
 let jwksCacheTimestamp = 0;
-const JWKS_CACHE_TTL = 300000; // 5 minutes
+let jwksCacheUri = "";
+let jwksLastForceRefreshTimestamp = 0;
+const JWKS_CACHE_TTL = 300_000; // 5 minutes
+const JWKS_FORCE_REFRESH_COOLDOWN = 10_000; // 10 seconds
 
-async function fetchJwks(jwksUri: string): Promise<JWK[]> {
+/**
+ * Clears the in-memory JWKS cache (for unit tests).
+ */
+export function _resetJwksCacheForTesting(): void {
+	jwksCache = [];
+	jwksCacheTimestamp = 0;
+	jwksCacheUri = "";
+	jwksLastForceRefreshTimestamp = 0;
+}
+
+function isJwkCompatibleWithAlg(jwk: JWK, alg: "RS256" | "ES256"): boolean {
+	if (alg === "RS256") {
+		return jwk.kty === "RSA" && (!jwk.alg || jwk.alg === "RS256");
+	}
+	return (
+		jwk.kty === "EC" &&
+		(!jwk.crv || jwk.crv === "P-256") &&
+		(!jwk.alg || jwk.alg === "ES256")
+	);
+}
+
+async function fetchJwks(
+	jwksUri: string,
+	forceRefresh = false,
+): Promise<JWK[]> {
 	const now = Date.now();
-	if (jwksCache.length > 0 && now - jwksCacheTimestamp < JWKS_CACHE_TTL) {
+	if (jwksUri !== jwksCacheUri) {
+		jwksCache = [];
+		jwksCacheTimestamp = 0;
+		jwksLastForceRefreshTimestamp = 0;
+		jwksCacheUri = jwksUri;
+	}
+
+	if (forceRefresh) {
+		if (now - jwksLastForceRefreshTimestamp < JWKS_FORCE_REFRESH_COOLDOWN) {
+			return jwksCache;
+		}
+		jwksLastForceRefreshTimestamp = now;
+	} else if (
+		jwksCache.length > 0 &&
+		now - jwksCacheTimestamp < JWKS_CACHE_TTL
+	) {
 		return jwksCache;
 	}
+
 	try {
 		if (jwksUri.startsWith("http://") || jwksUri.startsWith("https://")) {
-			const res = await fetch(jwksUri);
+			const res = await fetch(jwksUri, {
+				signal: AbortSignal.timeout(5000),
+			});
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			const data = await res.json();
 			if (data && Array.isArray(data.keys)) {
@@ -144,8 +193,64 @@ export function checkResourceAllowed({
 	}
 }
 
+function validateTokenClaims(
+	payload: any,
+	opts: { requireExp: boolean; expectedAudience?: string },
+): void {
+	const now = Math.floor(Date.now() / 1000);
+
+	if (payload.exp !== undefined && payload.exp !== null) {
+		if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+			throw new Error("Invalid token expiration (exp) claim");
+		}
+		if (payload.exp <= now) {
+			logger.warn("Token verification failed: token is expired.");
+			throw new Error("Token has expired");
+		}
+	} else if (opts.requireExp) {
+		throw new Error("Token is missing required expiration (exp) claim");
+	}
+
+	if (payload.nbf !== undefined && payload.nbf !== null) {
+		if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf)) {
+			throw new Error("Invalid token not-before (nbf) claim");
+		}
+		if (now + 30 < payload.nbf) {
+			throw new Error("Token is not yet valid (nbf)");
+		}
+	}
+
+	const expectedIssuer = config.auth.issuer;
+	if (expectedIssuer && payload.iss !== expectedIssuer) {
+		throw new Error(
+			`Token issuer '${payload.iss}' does not match expected issuer: ${expectedIssuer}`,
+		);
+	}
+
+	const targetAudience = config.auth.audience || opts.expectedAudience;
+	if (targetAudience) {
+		if (!payload.aud) {
+			throw new Error("Token is missing required audience (aud) claim");
+		}
+		const audiences: string[] = Array.isArray(payload.aud)
+			? payload.aud
+			: [payload.aud];
+		const allowed = audiences.some((a) =>
+			checkResourceAllowed({
+				requestedResource: a,
+				configuredResource: targetAudience,
+			}),
+		);
+		if (!allowed) {
+			throw new Error(
+				`Token audience '${payload.aud}' does not match expected audience: ${targetAudience}`,
+			);
+		}
+	}
+}
+
 /**
- * Verifies a token's signature and expiration, returning its payload.
+ * Verifies a token's signature and claims, returning its payload.
  * Supports symmetric HMAC (HS256), asymmetric public key PEM (RS256/ES256), dynamic JWKS URL keys, and OAuth Token Introspection (RFC 7662).
  */
 export async function verifyToken(
@@ -171,6 +276,7 @@ export async function verifyToken(
 					"Content-Type": "application/x-www-form-urlencoded",
 				},
 				body: params.toString(),
+				signal: AbortSignal.timeout(5000),
 			});
 		} catch (e) {
 			logger.error("Token introspection fetch failed: {error}", { error: e });
@@ -186,32 +292,11 @@ export async function verifyToken(
 		}
 
 		const data = await response.json();
-		if (!data || data.active === false) {
+		if (!data || data.active !== true) {
 			throw new Error("Token is not active");
 		}
 
-		// Validate audience if expectedAudience or JWT_AUDIENCE is defined
-		const targetAudience = config.auth.audience || expectedAudience;
-		if (targetAudience) {
-			if (!data.aud) {
-				throw new Error("Token is missing required audience (aud) claim");
-			}
-			const audiences: string[] = Array.isArray(data.aud)
-				? data.aud
-				: [data.aud];
-			const allowed = audiences.some((a) =>
-				checkResourceAllowed({
-					requestedResource: a,
-					configuredResource: targetAudience,
-				}),
-			);
-			if (!allowed) {
-				throw new Error(
-					`Token audience '${data.aud}' does not match expected audience: ${targetAudience}`,
-				);
-			}
-		}
-
+		validateTokenClaims(data, { requireExp: false, expectedAudience });
 		return data;
 	}
 
@@ -224,29 +309,34 @@ export async function verifyToken(
 	const payload = JSON.parse(base64urlDecode(parts[1]));
 	const signature = parts[2];
 
-	// 2.1 Basic expiration check
-	if (payload.exp && typeof payload.exp === "number") {
-		const now = Math.floor(Date.now() / 1000);
-		if (payload.exp < now) {
-			const err = new Error("Token has expired");
-			logger.warn("Token verification failed: token is expired.");
-			throw err;
-		}
-	}
-
-	// 2.2 Validate signature if required
+	// 2.1 Validate signature if required
 	if (config.auth.verificationRequired) {
+		const rawAlg = typeof header?.alg === "string" ? header.alg : "";
+		if (!rawAlg || rawAlg.toLowerCase() === "none") {
+			throw new Error(`Unsupported token algorithm: ${rawAlg || "missing"}`);
+		}
+
+		const publicKeyPem = config.auth.publicKey;
+		const jwksUri = config.auth.jwksUri;
+		const secret = config.auth.secret;
+		const hasAsymmetric = Boolean(publicKeyPem || jwksUri);
+		const hasSymmetric = Boolean(secret);
+
 		const data = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
 		const sigBytes = base64urlDecodeToBuffer(signature);
 		let cryptoKey: CryptoKey | null = null;
 		let algorithmName = "";
 
-		const alg = header.alg || "RS256";
-		if (alg === "HS256") {
-			algorithmName = "HMAC";
-			const secret = config.auth.secret;
-			if (!secret)
+		if (rawAlg === "HS256") {
+			if (hasAsymmetric) {
+				throw new Error(
+					"Algorithm HS256 is not allowed when asymmetric keys are configured",
+				);
+			}
+			if (!hasSymmetric || !secret) {
 				throw new Error("JWT_SECRET is not configured on the server");
+			}
+			algorithmName = "HMAC";
 			cryptoKey = await crypto.subtle.importKey(
 				"raw",
 				new TextEncoder().encode(secret),
@@ -254,10 +344,13 @@ export async function verifyToken(
 				false,
 				["verify"],
 			);
-		} else if (alg === "RS256" || alg === "ES256") {
-			algorithmName = alg === "RS256" ? "RSASSA-PKCS1-v1_5" : "ECDSA";
-			const publicKeyPem = config.auth.publicKey;
-			const jwksUri = config.auth.jwksUri;
+		} else if (rawAlg === "RS256" || rawAlg === "ES256") {
+			if (!hasAsymmetric) {
+				throw new Error(
+					"Neither JWT_PUBLIC_KEY nor JWKS_URI is configured on the server",
+				);
+			}
+			algorithmName = rawAlg === "RS256" ? "RSASSA-PKCS1-v1_5" : "ECDSA";
 
 			if (publicKeyPem) {
 				const pemContents = publicKeyPem
@@ -273,16 +366,39 @@ export async function verifyToken(
 					{
 						name: algorithmName,
 						hash: { name: "SHA-256" },
-						...(alg === "ES256" ? { namedCurve: "P-256" } : {}),
+						...(rawAlg === "ES256" ? { namedCurve: "P-256" } : {}),
 					},
 					false,
 					["verify"],
 				);
 			} else if (jwksUri) {
-				const keys = await fetchJwks(jwksUri);
-				const kid = header.kid;
-				const jwk = keys.find((k) => k.kid === kid);
-				if (!jwk) throw new Error(`No key found in JWKS for kid: ${kid}`);
+				let keys = await fetchJwks(jwksUri);
+				let jwk: JWK | undefined;
+
+				if (header.kid !== undefined) {
+					if (typeof header.kid !== "string" || header.kid.length === 0) {
+						throw new Error("Invalid key id (kid) in token header");
+					}
+					jwk = keys.find((k) => k.kid === header.kid);
+					if (!jwk) {
+						keys = await fetchJwks(jwksUri, true);
+						jwk = keys.find((k) => k.kid === header.kid);
+					}
+					if (!jwk) {
+						throw new Error(`No key found in JWKS for kid: ${header.kid}`);
+					}
+				} else {
+					if (keys.length === 1 && !keys[0]?.kid) {
+						jwk = keys[0];
+					} else {
+						throw new Error("No key found in JWKS: token header missing kid");
+					}
+				}
+
+				if (!isJwkCompatibleWithAlg(jwk, rawAlg)) {
+					throw new Error(`Incompatible JWKS key for algorithm ${rawAlg}`);
+				}
+
 				cryptoKey = await crypto.subtle.importKey(
 					"jwk",
 					jwk,
@@ -294,13 +410,13 @@ export async function verifyToken(
 					false,
 					["verify"],
 				);
-			} else {
-				throw new Error(
-					"Neither JWT_PUBLIC_KEY nor JWKS_URI is configured on the server",
-				);
 			}
 		} else {
-			throw new Error(`Unsupported token algorithm: ${alg}`);
+			throw new Error(`Unsupported token algorithm: ${rawAlg}`);
+		}
+
+		if (!cryptoKey) {
+			throw new Error("Verification key could not be resolved");
 		}
 
 		const isValid = await crypto.subtle.verify(
@@ -318,41 +434,17 @@ export async function verifyToken(
 		if (!isValid) {
 			throw new Error("Invalid token signature");
 		}
-	}
 
-	// 2.3 Validate audience if expectedAudience or JWT_AUDIENCE is defined
-	const targetAudience = config.auth.audience || expectedAudience;
-	if (targetAudience) {
-		if (!payload.aud) {
-			throw new Error("Token is missing required audience (aud) claim");
-		}
-		const audiences: string[] = Array.isArray(payload.aud)
-			? payload.aud
-			: [payload.aud];
-		const allowed = audiences.some((a) =>
-			checkResourceAllowed({
-				requestedResource: a,
-				configuredResource: targetAudience,
-			}),
-		);
-		if (!allowed) {
-			throw new Error(
-				`Token audience '${payload.aud}' does not match expected audience: ${targetAudience}`,
-			);
-		}
+		validateTokenClaims(payload, { requireExp: true, expectedAudience });
+	} else {
+		validateTokenClaims(payload, { requireExp: false, expectedAudience });
 	}
 
 	return payload;
 }
 
 /**
- * Extracts the user's roles from a decrypted JWT payload using JSONPath.
- * Checks if the configured admin role is present in those roles.
- *
- * @param jwtPayload Decrypted JWT payload dictionary.
- * @param jsonPathExpr JSONPath expression specifying where the roles array resides. Defaults to `"$.realm_access.roles"`.
- * @param adminRole Name of the admin role to check for. Defaults to `"nogoo9-admin"`.
- * @returns true if the user has the admin role, false otherwise.
+ * Checks if the configured admin role is present in the JWT roles.
  */
 export function extractAdminRole(
 	jwtPayload: unknown,
@@ -369,28 +461,7 @@ export function extractAdminRole(
 	if (!jwtPayload || typeof jwtPayload !== "object") {
 		return false;
 	}
-	try {
-		const match = JSONPath<unknown[]>({
-			path: jsonPathExpr,
-			json: jwtPayload as object,
-		});
-		if (!match || match.length === 0) {
-			return false;
-		}
-		const roles = match[0];
-		if (Array.isArray(roles)) {
-			return roles.includes(adminRole);
-		}
-		if (typeof roles === "string") {
-			return roles === adminRole;
-		}
-		return false;
-	} catch (err) {
-		logger.warn("Failed to extract admin role using JSONPath: {error}", {
-			error: err,
-		});
-		return false;
-	}
+	return extractUserRoles(jwtPayload, jsonPathExpr).includes(adminRole);
 }
 
 /**
@@ -417,19 +488,13 @@ export function extractTokenFromCookie(
 }
 
 /**
- * Checks if the JWT payload contains the required scope.
- * Supports both space-separated scope strings and array of scopes.
- *
- * @param jwtPayload Decrypted JWT payload dictionary.
- * @param requiredScope The required scope string (e.g., "mcp:read"). If undefined, returns true.
- * @param jsonPathExpr JSONPath expression specifying where the scope claim resides. Defaults to "$.scope".
- * @returns true if scope is present/valid, false otherwise.
+ * Checks if the JWT payload contains the required scope. Fails closed when scopes are missing.
  */
 export function hasRequiredScope(
 	jwtPayload: unknown,
 	requiredScope?: string,
 	jsonPathExpr = "$.scope",
-	strict = false,
+	_strict?: boolean,
 ): boolean {
 	if (!requiredScope) {
 		return true;
@@ -437,69 +502,26 @@ export function hasRequiredScope(
 	if (!jwtPayload || typeof jwtPayload !== "object") {
 		return false;
 	}
-	try {
-		// First try JSONPath lookup
-		const match = JSONPath<unknown[]>({
-			path: jsonPathExpr,
-			json: jwtPayload as object,
-		});
-		let scopesVal: unknown = match && match.length > 0 ? match[0] : undefined;
 
-		// Fallback to $.scp if default $.scope returned nothing
-		if (scopesVal === undefined && jsonPathExpr === "$.scope") {
-			const fallbackMatch = JSONPath<unknown[]>({
-				path: "$.scp",
-				json: jwtPayload as object,
-			});
-			scopesVal =
-				fallbackMatch && fallbackMatch.length > 0
-					? fallbackMatch[0]
-					: undefined;
-		}
-
-		// Direct fallback checks if JSONPath didn't resolve anything
-		if (scopesVal === undefined) {
-			scopesVal = (jwtPayload as any).scope ?? (jwtPayload as any).scp;
-		}
-
-		if (
-			scopesVal === undefined ||
-			scopesVal === null ||
-			(Array.isArray(scopesVal) && scopesVal.length === 0) ||
-			(typeof scopesVal === "string" && scopesVal.trim() === "")
-		) {
-			return !strict;
-		}
-
-		const userScopes: string[] = Array.isArray(scopesVal)
-			? scopesVal.map((s) => String(s))
-			: typeof scopesVal === "string"
-				? scopesVal.split(/\s+/)
-				: [];
-
-		if (userScopes.includes(requiredScope)) {
-			return true;
-		}
-
-		const adminScope = config.auth.requiredAdminScope;
-		if (adminScope && userScopes.includes(adminScope)) {
-			return true;
-		}
-
-		if (
-			requiredScope === "nogoo9:read" &&
-			userScopes.includes("nogoo9:write")
-		) {
-			return true;
-		}
-
-		return false;
-	} catch (err) {
-		logger.warn("Failed to extract scope using JSONPath: {error}", {
-			error: err,
-		});
+	const userScopes = extractUserScopes(jwtPayload, jsonPathExpr);
+	if (userScopes.length === 0) {
 		return false;
 	}
+
+	if (userScopes.includes(requiredScope)) {
+		return true;
+	}
+
+	const adminScope = config.auth.requiredAdminScope;
+	if (adminScope && userScopes.includes(adminScope)) {
+		return true;
+	}
+
+	if (requiredScope === "nogoo9:read" && userScopes.includes("nogoo9:write")) {
+		return true;
+	}
+
+	return false;
 }
 
 /**
@@ -520,12 +542,7 @@ export function verifyScopeOrThrow(
 
 /**
  * Checks if the JWT payload contains the required role.
- * Supports checking standard roles arrays or strings, and always allows admins.
- *
- * @param jwtPayload Decrypted JWT payload dictionary.
- * @param requiredRole The required role string (e.g., "mcp-reader"). If undefined, returns true.
- * @param jsonPathExpr JSONPath expression specifying where the roles claim resides. Defaults to "$.realm_access.roles".
- * @returns true if role is present/valid, false otherwise.
+ * Supports checking roles arrays or delimited role strings, and always allows admins.
  */
 export function hasRequiredRole(
 	jwtPayload: unknown,
@@ -546,58 +563,11 @@ export function hasRequiredRole(
 		return true;
 	}
 
-	try {
-		// First try JSONPath lookup
-		const match = JSONPath<unknown[]>({
-			path: jsonPathExpr,
-			json: jwtPayload as object,
-		});
-		let rolesVal: unknown = match && match.length > 0 ? match[0] : undefined;
-
-		// Fallback to $.roles if default $.realm_access.roles returned nothing
-		if (rolesVal === undefined && jsonPathExpr === "$.realm_access.roles") {
-			const fallbackMatch = JSONPath<unknown[]>({
-				path: "$.roles",
-				json: jwtPayload as object,
-			});
-			rolesVal =
-				fallbackMatch && fallbackMatch.length > 0
-					? fallbackMatch[0]
-					: undefined;
-		}
-
-		// Direct fallback checks if JSONPath didn't resolve anything
-		if (rolesVal === undefined) {
-			rolesVal =
-				(jwtPayload as any).roles ?? (jwtPayload as any).realm_access?.roles;
-		}
-
-		if (
-			rolesVal === undefined ||
-			rolesVal === null ||
-			(Array.isArray(rolesVal) && rolesVal.length === 0) ||
-			(typeof rolesVal === "string" && rolesVal.trim() === "")
-		) {
-			if (requiredRole === config.auth.defaultRole) {
-				return true;
-			}
-			return false;
-		}
-
-		if (Array.isArray(rolesVal)) {
-			return rolesVal.some((r) => String(r) === requiredRole);
-		}
-		if (typeof rolesVal === "string") {
-			const parts = rolesVal.split(/[\s,]+/);
-			return parts.includes(requiredRole);
-		}
-		return false;
-	} catch (err) {
-		logger.warn("Failed to extract roles using JSONPath: {error}", {
-			error: err,
-		});
-		return false;
+	const userRoles = extractUserRoles(jwtPayload, jsonPathExpr);
+	if (userRoles.length === 0) {
+		return requiredRole === config.auth.defaultRole;
 	}
+	return userRoles.includes(requiredRole);
 }
 
 /**
@@ -635,8 +605,11 @@ export function verifyAccessOrThrow(
 			if (config.auth.adminUsers.includes(sub)) {
 				return;
 			}
-		} catch (_) {
-			// Ignore identity extraction failures
+		} catch (err) {
+			if (err instanceof InvalidUserIdentityError) {
+				throw err;
+			}
+			// Ignore missing/non-object identity extraction failures
 		}
 	}
 
@@ -716,14 +689,20 @@ export function isAdminUser(jwtPayload: unknown): boolean {
 			if (config.auth.adminUsers.includes(sub)) {
 				return true;
 			}
-		} catch (_) {
-			// Ignore
+		} catch (err) {
+			if (err instanceof InvalidUserIdentityError) {
+				throw err;
+			}
+			// Ignore missing/non-object identity extraction failures
 		}
 	}
 	try {
 		verifyAccessOrThrow(jwtPayload, "admin");
 		return true;
-	} catch (_) {
+	} catch (err) {
+		if (err instanceof InvalidUserIdentityError) {
+			throw err;
+		}
 		return false;
 	}
 }

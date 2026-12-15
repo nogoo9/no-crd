@@ -201,7 +201,9 @@ function Dashboard() {
 		try {
 			const verifier = generateRandomString(64);
 			const challenge = await generateChallenge(verifier);
+			const state = generateRandomString(32);
 			sessionStorage.setItem("nocr_code_verifier", verifier);
+			sessionStorage.setItem("nocr_oauth_state", state);
 
 			const redirectUri = `${window.location.origin}${basePath}/ui`;
 
@@ -219,6 +221,7 @@ function Dashboard() {
 			authUrl.searchParams.set("redirect_uri", redirectUri);
 			authUrl.searchParams.set("code_challenge", challenge);
 			authUrl.searchParams.set("code_challenge_method", "S256");
+			authUrl.searchParams.set("state", state);
 
 			const scopeStr = Array.isArray(oauthConfig.scopes)
 				? oauthConfig.scopes.join(" ")
@@ -231,18 +234,22 @@ function Dashboard() {
 		}
 	};
 
-	const handleLogout = () => {
-		void (async () => {
-			try {
-				await fetch(`${basePath}/logout`, { method: "POST" });
-				await fetch(`${basePath}/mcp/logout`, { method: "POST" });
-			} catch (_) {}
-		})();
+	const handleLogout = async () => {
+		try {
+			await fetch(`${basePath}/logout`, {
+				method: "POST",
+				credentials: "same-origin",
+			});
+		} catch (_) {}
 		localStorage.removeItem("nocr_token");
 		sessionStorage.removeItem("nocr_code_verifier");
+		sessionStorage.removeItem("nocr_oauth_state");
+		sessionStorage.removeItem("nocr_post_login_redirect_uri");
 		setIsAutoRefresh(false);
 		localStorage.setItem("nocr_auto_refresh", "false");
 		setActiveToken("");
+		setConnectionError("");
+		setIsInitialized(false);
 		setWorkspaces([]);
 		setTemplates([]);
 		setCapabilities({
@@ -263,9 +270,36 @@ function Dashboard() {
 		}
 
 		const params = new URLSearchParams(window.location.search);
+		const requestedRedirect = params.get("redirect_uri");
+		if (requestedRedirect) {
+			if (isSafeRedirectUri(requestedRedirect)) {
+				sessionStorage.setItem("nocr_post_login_redirect_uri", requestedRedirect);
+			}
+			const cleanedUrl = new URL(window.location.href);
+			cleanedUrl.searchParams.delete("redirect_uri");
+			window.history.replaceState({}, "", cleanedUrl.toString());
+		}
+
 		const code = params.get("code");
 		if (code) {
 			const verifier = sessionStorage.getItem("nocr_code_verifier");
+			const expectedState = sessionStorage.getItem("nocr_oauth_state");
+			const returnedState = params.get("state");
+			if (!expectedState || !returnedState || returnedState !== expectedState) {
+				sessionStorage.removeItem("nocr_oauth_state");
+				sessionStorage.removeItem("nocr_code_verifier");
+				const cleanUrl = new URL(window.location.href);
+				cleanUrl.searchParams.delete("code");
+				cleanUrl.searchParams.delete("state");
+				cleanUrl.searchParams.delete("session_state");
+				cleanUrl.searchParams.delete("iss");
+				window.history.replaceState({}, "", cleanUrl.toString());
+				triggerToast(
+					"OAuth state mismatch: authentication response rejected.",
+					"error",
+				);
+				return;
+			}
 			if (verifier) {
 				const exchangeCode = async () => {
 					try {
@@ -294,18 +328,55 @@ function Dashboard() {
 
 						if (resp.ok) {
 							const data = await resp.json();
-							const token = data.id_token || data.access_token;
+							const token = data.access_token || data.id_token;
 							if (token) {
+								if (data.refresh_token) {
+									try {
+										const refreshResp = await fetch(`${basePath}/auth/set-refresh`, {
+											method: "POST",
+											credentials: "same-origin",
+											headers: {
+												Authorization: `Bearer ${token}`,
+												"Content-Type": "application/json",
+											},
+											body: JSON.stringify({
+												refresh_token: data.refresh_token,
+												refresh_expires_in: data.refresh_expires_in,
+											}),
+										});
+										if (!refreshResp.ok) {
+											console.warn(
+												"Failed to store server refresh cookie:",
+												refreshResp.status,
+											);
+										}
+									} catch (refreshErr) {
+										console.warn(
+											"Error storing server refresh cookie:",
+											refreshErr,
+										);
+									}
+								}
 								localStorage.setItem("nocr_token", token);
 								setActiveToken(token);
 								setIsAutoRefresh(true);
 								localStorage.setItem("nocr_auto_refresh", "true");
+								sessionStorage.removeItem("nocr_oauth_state");
 								sessionStorage.removeItem("nocr_code_verifier");
 								const cleanUrl = new URL(window.location.href);
 								cleanUrl.searchParams.delete("code");
+								cleanUrl.searchParams.delete("state");
 								cleanUrl.searchParams.delete("session_state");
 								cleanUrl.searchParams.delete("iss");
 								window.history.replaceState({}, "", cleanUrl.toString());
+								const pendingRedirect = sessionStorage.getItem(
+									"nocr_post_login_redirect_uri",
+								);
+								if (pendingRedirect && isSafeRedirectUri(pendingRedirect)) {
+									sessionStorage.removeItem("nocr_post_login_redirect_uri");
+									window.location.replace(pendingRedirect);
+									return;
+								}
 								triggerToast("Logged in via Single Sign-On (SSO)!");
 							}
 						} else {
@@ -319,6 +390,19 @@ function Dashboard() {
 			}
 		}
 	}, []);
+
+	// Consume pending redirect_uri for already-authenticated sessions
+	useEffect(() => {
+		if (!isInitialized) return;
+		if (isAuthRequired && !activeToken) return;
+		const pendingRedirect = sessionStorage.getItem(
+			"nocr_post_login_redirect_uri",
+		);
+		if (pendingRedirect && isSafeRedirectUri(pendingRedirect)) {
+			sessionStorage.removeItem("nocr_post_login_redirect_uri");
+			window.location.replace(pendingRedirect);
+		}
+	}, [isInitialized, isAuthRequired, activeToken]);
 
 	// Proactive OIDC Refresh Token Watcher
 	useEffect(() => {
@@ -413,11 +497,9 @@ function Dashboard() {
 	const refreshData = async () => {
 		if (!isInitialized) return;
 		try {
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
-
 			const capRes = await app.callServerTool({
 				name: "get_capabilities",
-				arguments: { jwtPayload },
+				arguments: {},
 			});
 			if (capRes && !capRes.isError && capRes.structuredContent) {
 				const content = capRes.structuredContent as any;
@@ -435,12 +517,12 @@ function Dashboard() {
 				arguments: {},
 			});
 			if (nsRes && !nsRes.isError && nsRes.structuredContent) {
-				setNamespace((nsRes.structuredContent as any).namespace || "default");
+				setNamespace((nsRes.structuredContent as any).namespace || "nogoo9");
 			}
 
 			const tmplRes = await app.callServerTool({
 				name: "list_templates",
-				arguments: { namespace, jwtPayload },
+				arguments: { namespace },
 			});
 			if (tmplRes && !tmplRes.isError && tmplRes.structuredContent) {
 				setTemplates((tmplRes.structuredContent as any).templates || []);
@@ -448,7 +530,7 @@ function Dashboard() {
 
 			const wsRes = await app.callServerTool({
 				name: "list_workspaces",
-				arguments: { namespace, jwtPayload },
+				arguments: { namespace },
 			});
 			if (wsRes && !wsRes.isError && wsRes.structuredContent) {
 				const wsList = (wsRes.structuredContent as any).workspaces || [];
@@ -458,7 +540,7 @@ function Dashboard() {
 							try {
 								const detail = await app.callServerTool({
 									name: "get_workspace",
-									arguments: { id: ws.id, namespace, jwtPayload },
+									arguments: { id: ws.id, namespace },
 								});
 								if (detail && !detail.isError && detail.structuredContent) {
 									return detail.structuredContent as any;
@@ -520,7 +602,6 @@ function Dashboard() {
 		try {
 			triggerToast(`Spawning sandbox "${id}"...`);
 			setSelectedTemplate(null);
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "spawn_workspace",
 				arguments: {
@@ -530,7 +611,6 @@ function Dashboard() {
 					userSub: userSub || undefined,
 					namespace,
 					context: contextVars,
-					jwtPayload,
 				},
 			});
 
@@ -549,10 +629,9 @@ function Dashboard() {
 	const stopWorkspace = async (id: string) => {
 		try {
 			triggerToast(`Stopping workspace "${id}"...`);
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "stop_workspace",
-				arguments: { id, namespace, jwtPayload },
+				arguments: { id, namespace },
 			});
 			if (res && res.isError) {
 				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Stop failed";
@@ -569,10 +648,9 @@ function Dashboard() {
 	const upgradeWorkspace = async (id: string) => {
 		try {
 			triggerToast(`Initiating background upgrade for workspace "${id}"...`);
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "upgrade_workspace",
-				arguments: { id, namespace, jwtPayload },
+				arguments: { id, namespace },
 			});
 			if (res && res.isError) {
 				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Upgrade failed";
@@ -589,10 +667,9 @@ function Dashboard() {
 	const upgradeAllWorkspaces = async () => {
 		try {
 			triggerToast("Initiating bulk upgrade for all outdated workspaces...");
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "upgrade_all_workspaces",
-				arguments: { namespace, jwtPayload },
+				arguments: { namespace },
 			});
 			if (res && res.isError) {
 				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Bulk upgrade failed";
@@ -638,7 +715,6 @@ function Dashboard() {
 			if (advData.prestopCmd) annotations["nogoo9/prestop.cmd"] = advData.prestopCmd;
 			if (advData.prestopSidecar) annotations["nogoo9/prestop.sidecar"] = advData.prestopSidecar;
 
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "create_template",
 				arguments: {
@@ -646,7 +722,6 @@ function Dashboard() {
 					namespace,
 					spec: parsedSpec,
 					annotations,
-					jwtPayload,
 				},
 			});
 
@@ -666,10 +741,9 @@ function Dashboard() {
 		if (!confirm(`Are you sure you want to delete template ConfigMap "${name}"?`)) return;
 		try {
 			triggerToast(`Deleting template "${name}"...`);
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "delete_template",
-				arguments: { name, namespace, jwtPayload },
+				arguments: { name, namespace },
 			});
 			if (res && res.isError) {
 				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Delete failed";
@@ -694,7 +768,6 @@ function Dashboard() {
 				arguments: {
 					name: ws.podName,
 					namespace,
-					jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 				},
 			});
 			if (res && !res.isError && res.structuredContent) {
@@ -715,7 +788,6 @@ function Dashboard() {
 				arguments: {
 					id: ws.id,
 					namespace,
-					jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 				},
 			});
 			if (res && !res.isError && res.structuredContent) {
@@ -741,7 +813,12 @@ function Dashboard() {
 		const payload = decodeJwt(activeToken);
 		if (payload) {
 			const jsonPath = oauthConfig.subJsonPath || "$.sub";
-			return getValueByJsonPath(payload, jsonPath) || payload.sub || payload.name || "User";
+			const rawSub =
+				getValueByJsonPath(payload, jsonPath) ??
+				payload.sub ??
+				payload.name ??
+				"User";
+			return String(rawSub);
 		}
 		return "Anonymous";
 	};
@@ -776,12 +853,22 @@ function Dashboard() {
 							<h2 className="text-lg font-extrabold serif text-[var(--ink)]">Connection Failed</h2>
 							<p className="text-xs text-[var(--ink-3)] leading-relaxed font-mono">{connectionError}</p>
 						</div>
-						<button
-							onClick={() => window.location.reload()}
-							className="btn btn-primary w-full py-2 text-xs cursor-pointer"
-						>
-							Retry Connection
-						</button>
+						<div className="flex flex-col sm:flex-row gap-2">
+							<button
+								onClick={() => window.location.reload()}
+								className="btn btn-primary flex-1 py-2 text-xs cursor-pointer"
+							>
+								Retry Connection
+							</button>
+							{isAuthRequired && (
+								<button
+									onClick={() => void handleLogout()}
+									className="btn btn-ghost border border-[var(--line)] flex-1 py-2 text-xs cursor-pointer"
+								>
+									Logout
+								</button>
+							)}
+						</div>
 					</div>
 				</div>
 			);

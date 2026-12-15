@@ -14,6 +14,19 @@ const logger = getLogger(["nogoo9", "ui"]);
 const APP_URI = "ui://nogoo9/app";
 const UI_ENABLED = config.ui.enabled;
 
+function escapeHtml(str: string): string {
+	return str
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;")
+		.replace(/'/g, "&#39;");
+}
+
+function safeJsonInline(val: unknown): string {
+	return JSON.stringify(val).replace(/</g, "\\u003c");
+}
+
 /**
  * Reads the HTML interface bundle from the build target directory.
  * If the asset is missing or not yet built, returns a fallback error UI.
@@ -44,20 +57,22 @@ export function loadUiHtml(distDir: string, basePrefix = ""): string {
 			tokenUrl: config.ui.oauth.tokenUrl,
 			endSessionUrl: config.ui.oauth.endSessionUrl,
 			subJsonPath: config.auth.subJsonPath,
+			rolesJsonPath: config.auth.rolesJsonPath,
+			scopeJsonPath: config.auth.scopeJsonPath,
 		};
 		const uiConfig = {
 			title: config.ui.title,
 			subtitle: config.ui.subtitle,
 		};
 		const configScript = `<script>
-window.__NOCR_BASE_URL__ = ${JSON.stringify(basePrefix)};
-window.__NOCR_OAUTH_CONFIG__ = ${JSON.stringify(oauthConfig)};
-window.__NOCR_UI_CONFIG__ = ${JSON.stringify(uiConfig)};
+window.__NOCR_BASE_URL__ = ${safeJsonInline(basePrefix)};
+window.__NOCR_OAUTH_CONFIG__ = ${safeJsonInline(oauthConfig)};
+window.__NOCR_UI_CONFIG__ = ${safeJsonInline(uiConfig)};
 </script>`;
 		html = html.replace("<head>", `<head>${configScript}`);
 		html = html.replace(
 			/<title>[^<]*<\/title>/i,
-			`<title>${config.ui.title}</title>`,
+			`<title>${escapeHtml(config.ui.title)}</title>`,
 		);
 		return html;
 	} catch (err) {
@@ -75,7 +90,7 @@ export function loadErrorHtml(distDir: string, basePrefix = ""): string {
 		logger.debug("Loading Error HTML page from {htmlPath}", { htmlPath });
 		let html = readFileSync(htmlPath, "utf-8");
 		const configScript = `<script>
-window.__NOCR_BASE_URL__ = ${JSON.stringify(basePrefix)};
+window.__NOCR_BASE_URL__ = ${safeJsonInline(basePrefix)};
 </script>`;
 		html = html.replace("<head>", `<head>${configScript}`);
 		return html;

@@ -136,7 +136,7 @@
               throw new Error("Theme load failed");
             })
             .then(css => {
-              customStyleTag.innerHTML = css;
+              customStyleTag.textContent = css;
             })
             .catch(err => console.error("Error loading theme:", err));
         }
