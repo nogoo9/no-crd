@@ -5,6 +5,7 @@ import {
 	extractUserRoles,
 	extractUserScopes,
 	InvalidUserIdentityError,
+	trimChar,
 } from "~/auth/index.js";
 import { ANNOTATION_KEYS, config } from "~/config/index.js";
 
@@ -219,18 +220,23 @@ export function checkResourceAllowed({
 		if (reqUrl.host.toLowerCase() !== confUrl.host.toLowerCase()) {
 			return false;
 		}
-		const reqPath = reqUrl.pathname.replace(/\/+$/, "") || "/";
-		const confPath = confUrl.pathname.replace(/\/+$/, "") || "/";
+		const reqPath = trimChar(reqUrl.pathname, "/", "end") || "/";
+		const confPath = trimChar(confUrl.pathname, "/", "end") || "/";
 		if (confPath === "/") {
 			return reqPath === "/" || reqPath.startsWith("/");
 		}
 		return reqPath === confPath || reqPath.startsWith(`${confPath}/`);
 	} catch (_) {
-		const normReq = requestedResource.trim().replace(/\/+$/, "").toLowerCase();
-		const normConf = configuredResource
-			.trim()
-			.replace(/\/+$/, "")
-			.toLowerCase();
+		const normReq = trimChar(
+			requestedResource.trim(),
+			"/",
+			"end",
+		).toLowerCase();
+		const normConf = trimChar(
+			configuredResource.trim(),
+			"/",
+			"end",
+		).toLowerCase();
 		return normReq !== "" && normReq === normConf;
 	}
 }

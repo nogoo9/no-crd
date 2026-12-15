@@ -44,15 +44,36 @@ export function validateK8sLabelSub(sub: string): string {
 }
 
 /**
+ * Strips repeated occurrences of a single character from the start and/or end
+ * of a string in linear time, avoiding polynomial regex backtracking.
+ */
+export function trimChar(
+	value: string,
+	char: string,
+	edges: "both" | "end" = "both",
+): string {
+	let start = 0;
+	let end = value.length;
+	if (edges === "both") {
+		while (start < end && value[start] === char) {
+			start++;
+		}
+	}
+	while (end > start && value[end - 1] === char) {
+		end--;
+	}
+	return value.slice(start, end);
+}
+
+/**
  * Normalizes an arbitrary identifier (or K8s label-safe sub) into a lowercase
  * RFC 1123 DNS label suitable for Kubernetes Pod and ServiceAccount names.
  */
 export function toDns1123Label(value: string, maxLength = 63): string {
-	const normalized = value
-		.toLowerCase()
-		.replace(/[^a-z0-9-]+/g, "-")
-		.replace(/-+/g, "-")
-		.replace(/^-+|-+$/g, "");
+	const normalized = trimChar(
+		value.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+		"-",
+	);
 
 	const base = normalized.length > 0 ? normalized : "u";
 	if (base.length <= maxLength) {
@@ -61,7 +82,7 @@ export function toDns1123Label(value: string, maxLength = 63): string {
 
 	const hash = createHash("sha256").update(value).digest("hex").slice(0, 6);
 	const prefixLen = Math.max(1, maxLength - 7);
-	const prefix = base.slice(0, prefixLen).replace(/-+$/g, "") || "u";
+	const prefix = trimChar(base.slice(0, prefixLen), "-", "end") || "u";
 	return `${prefix}-${hash}`;
 }
 

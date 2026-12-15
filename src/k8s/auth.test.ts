@@ -1055,6 +1055,19 @@ describe("Phase 1 security hardening (alg binding, claims, JWKS cooldown, intros
 				configuredResource: "https://gw.example.com/",
 			}),
 		).toBe(true);
+		expect(
+			checkResourceAllowed({
+				requestedResource: "resource///",
+				configuredResource: "resource",
+			}),
+		).toBe(true);
+		const longSlashResource = `a${"/".repeat(50_000)}b`;
+		expect(
+			checkResourceAllowed({
+				requestedResource: `${longSlashResource}/`,
+				configuredResource: longSlashResource,
+			}),
+		).toBe(true);
 
 		process.env.JWT_SECRET = "super-secret-hmac-key";
 		process.env.JWT_AUDIENCE = "https://gw.example.com/nocr";

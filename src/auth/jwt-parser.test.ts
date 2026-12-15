@@ -115,6 +115,13 @@ describe("jwt-parser unified claim extraction and K8s identity validation", () =
 			expect(a).toMatch(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/);
 		});
 
+		test("handles long repeated hyphen sequences in linear time", () => {
+			expect(toDns1123Label("-".repeat(50_000))).toBe("u");
+			expect(
+				toDns1123Label(`${"-".repeat(50_000)}abc${"-".repeat(50_000)}`),
+			).toBe("abc");
+		});
+
 		test("WORKSPACE_ID_REGEX accepts valid IDs and rejects traversal or >63-char IDs", () => {
 			expect(WORKSPACE_ID_REGEX.test("ws_1-Alpha")).toBe(true);
 			expect(WORKSPACE_ID_REGEX.test("../evil")).toBe(false);

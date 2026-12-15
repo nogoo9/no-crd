@@ -20,6 +20,7 @@ export {
 	K8S_LABEL_VALUE_REGEX,
 	SESSION_CLAIMS_SYMBOL,
 	toDns1123Label,
+	trimChar,
 	validateK8sLabelSub,
 	WORKSPACE_ID_REGEX,
 } from "./jwt-parser.js";

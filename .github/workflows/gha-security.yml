@@ -44,7 +44,7 @@ jobs:
           persist-credentials: false
 
       - name: Install zizmor
-        run: pipx install zizmor==1.5.2
+        run: pipx install zizmor==1.33.1
 
       - name: Run zizmor
         run: zizmor .
