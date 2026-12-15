@@ -248,6 +248,17 @@ data:
           },
           "protocolMappers": [
             {
+              "name": "subject mapper",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-sub-mapper",
+              "consentRequired": false,
+              "config": {
+                "id.token.claim": "true",
+                "access.token.claim": "true",
+                "introspection.token.claim": "true"
+              }
+            },
+            {
               "name": "audience mapper",
               "protocol": "openid-connect",
               "protocolMapper": "oidc-audience-mapper",

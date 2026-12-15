@@ -254,7 +254,10 @@ async function main() {
 			},
 		);
 		const isErr1 = upgradeAllNonAdminRes.data?.result?.isError;
-		const errMsg1 = upgradeAllNonAdminRes.data?.result?.message || "";
+		const errMsg1 =
+			upgradeAllNonAdminRes.data?.result?.message ||
+			upgradeAllNonAdminRes.data?.result?.content?.[0]?.text ||
+			"";
 		if (!isErr1 || !errMsg1.includes("Forbidden")) {
 			throw new Error(
 				`Expected upgrade_all_workspaces by non-admin to be Forbidden. Got: ${JSON.stringify(upgradeAllNonAdminRes.data)}`,
@@ -277,8 +280,11 @@ async function main() {
 			},
 		);
 		const isErr2 = crossUserUpgradeRes.data?.result?.isError;
-		const errMsg2 = crossUserUpgradeRes.data?.result?.message || "";
-		if (!isErr2 || !errMsg2.includes("access denied")) {
+		const errMsg2 =
+			crossUserUpgradeRes.data?.result?.message ||
+			crossUserUpgradeRes.data?.result?.content?.[0]?.text ||
+			"";
+		if (!isErr2 || !errMsg2.toLowerCase().includes("access denied")) {
 			throw new Error(
 				`Expected cross-user upgrade by non-admin to fail with access denied. Got: ${JSON.stringify(crossUserUpgradeRes.data)}`,
 			);

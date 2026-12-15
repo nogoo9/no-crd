@@ -1,4 +1,6 @@
+import net from "node:net";
 import { config } from "~/config/index.js";
+import type { TrustProxyConfig } from "~/config/server.js";
 
 export interface CookieFormatOptions {
 	path?: string;
@@ -35,7 +37,116 @@ export function computeRefreshCookieTtl(refreshExpiresIn?: number): number {
 	) {
 		return configuredMax;
 	}
-	return Math.min(Math.floor(refreshExpiresIn), configuredMax);
+	return Math.min(Math.max(1, Math.floor(refreshExpiresIn)), configuredMax);
+}
+
+const NAMED_PROXY_CIDRS: Record<string, string[]> = {
+	loopback: ["127.0.0.0/8", "::1/128"],
+	linklocal: ["169.254.0.0/16", "fe80::/10"],
+	uniquelocal: ["fc00::/7", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
+};
+
+function normalizeRemoteAddress(rawIp: string | undefined | null): string {
+	if (!rawIp) return "";
+	let ip = rawIp.trim().replace(/^::ffff:/i, "");
+	const zoneIdx = ip.indexOf("%");
+	if (zoneIdx !== -1) {
+		ip = ip.slice(0, zoneIdx);
+	}
+	return ip;
+}
+
+function addTrustProxyEntry(blockList: net.BlockList, entry: string): void {
+	const trimmed = entry.trim();
+	if (!trimmed) return;
+	const named = NAMED_PROXY_CIDRS[trimmed.toLowerCase()];
+	if (named) {
+		for (const cidr of named) {
+			addTrustProxyEntry(blockList, cidr);
+		}
+		return;
+	}
+
+	const slashIdx = trimmed.indexOf("/");
+	if (slashIdx !== -1) {
+		const baseIp = normalizeRemoteAddress(trimmed.slice(0, slashIdx));
+		const prefix = Number(trimmed.slice(slashIdx + 1));
+		const family = net.isIP(baseIp);
+		if (
+			(family === 4 || family === 6) &&
+			Number.isInteger(prefix) &&
+			prefix >= 0 &&
+			prefix <= (family === 4 ? 32 : 128)
+		) {
+			blockList.addSubnet(baseIp, prefix, family === 4 ? "ipv4" : "ipv6");
+		}
+		return;
+	}
+
+	const singleIp = normalizeRemoteAddress(trimmed);
+	const family = net.isIP(singleIp);
+	if (family === 4 || family === 6) {
+		blockList.addAddress(singleIp, family === 4 ? "ipv4" : "ipv6");
+	}
+}
+
+/**
+ * Checks whether a socket remote IP is trusted under the configured Fastify `trustProxy` setting.
+ */
+export function isTrustedProxyRemoteAddress(
+	remoteAddress: string | undefined | null,
+	trustProxy: TrustProxyConfig | undefined,
+): boolean {
+	if (trustProxy === undefined || trustProxy === false || trustProxy === 0) {
+		return false;
+	}
+	if (trustProxy === true) {
+		return true;
+	}
+	if (typeof trustProxy === "number") {
+		return Number.isFinite(trustProxy) && trustProxy > 0;
+	}
+	const ip = normalizeRemoteAddress(remoteAddress);
+	const family = net.isIP(ip);
+	if (family !== 4 && family !== 6) {
+		return false;
+	}
+	const entries = Array.isArray(trustProxy) ? trustProxy : [trustProxy];
+	const blockList = new net.BlockList();
+	for (const entry of entries) {
+		if (typeof entry === "string") {
+			for (const part of entry.split(",")) {
+				addTrustProxyEntry(blockList, part);
+			}
+		}
+	}
+	return blockList.check(ip, family === 4 ? "ipv4" : "ipv6");
+}
+
+/**
+ * Returns true if `request` appears to be a real FastifyRequest whose `host` and `protocol`
+ * getters already enforce Fastify's IP-verified `trustProxy` policy.
+ */
+export function isFastifyResolvedRequest(request: any): boolean {
+	return Boolean(
+		request &&
+			request.raw !== undefined &&
+			typeof request.host === "string" &&
+			typeof request.protocol === "string",
+	);
+}
+
+/**
+ * Checks if forwarding headers (`x-forwarded-*`) on a non-Fastify or synthetic request
+ * come from a peer trusted by the server's `trustProxy` configuration.
+ */
+export function isTrustedProxyRequest(request: any): boolean {
+	const trustProxy = (request?.server?.trustProxyConfig ??
+		request?.server?.initialConfig?.trustProxy ??
+		false) as TrustProxyConfig;
+	const remoteAddr =
+		request?.socket?.remoteAddress ?? request?.raw?.socket?.remoteAddress;
+	return isTrustedProxyRemoteAddress(remoteAddr, trustProxy);
 }
 
 /**
@@ -52,14 +163,13 @@ export function resolveCookieSecure(request?: any): boolean {
 	if (config.tls.cert) {
 		return true;
 	}
+	if (isFastifyResolvedRequest(request)) {
+		return request.protocol === "https";
+	}
 	if (request?.protocol === "https") {
 		return true;
 	}
-	const trusted = Boolean(
-		request?.server?.trustProxyConfig ??
-			request?.server?.initialConfig?.trustProxy,
-	);
-	if (trusted) {
+	if (isTrustedProxyRequest(request)) {
 		const rawProto = request?.headers?.["x-forwarded-proto"];
 		const firstVal = Array.isArray(rawProto) ? rawProto[0] : rawProto;
 		if (typeof firstVal === "string") {

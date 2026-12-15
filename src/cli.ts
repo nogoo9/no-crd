@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { authSchema } from "./config/auth.js";
@@ -9,6 +9,7 @@ import { k8sSchema } from "./config/k8s.js";
 import { serverSchema } from "./config/server.js";
 import { tlsSchema } from "./config/tls.js";
 import { uiSchema } from "./config/ui.js";
+import { APP_VERSION } from "./version.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -85,15 +86,92 @@ Options:`);
 	console.log(
 		`${"  -c, --check-permissions".padEnd(29)} Run Kubernetes RBAC permissions diagnostics and exit`,
 	);
+	console.log(`${"  -v, --version".padEnd(29)} Show version number and exit`);
 	console.log(`${"  -h, --help".padEnd(29)} Show this help message`);
 }
 
+const ALLOW_EMPTY_SINGLE_ENV = new Set([
+	"AUTH_REQUIRED_READ_SCOPE",
+	"AUTH_REQUIRED_WRITE_SCOPE",
+	"AUTH_REQUIRED_ADMIN_SCOPE",
+	"AUTH_REQUIRED_READ_ROLE",
+	"AUTH_REQUIRED_WRITE_ROLE",
+	"AUTH_ADMIN_ROLE",
+	"AUTH_DEFAULT_ROLE",
+]);
+
+const PORT_SCHEMA_KEYS = new Set([
+	"port",
+	"internalPort",
+	"defaultWorkspacePort",
+]);
+
+const NON_NEGATIVE_INT_KEYS = new Set(["maxAge", "maxWorkspacesPerUser"]);
+
+export class CliArgumentError extends Error {
+	readonly exitCode: number;
+	readonly showHelp: boolean;
+
+	constructor(message: string, exitCode = 1, showHelp = false) {
+		super(message);
+		this.name = "CliArgumentError";
+		this.exitCode = exitCode;
+		this.showHelp = showHelp;
+	}
+}
+
+export interface ResolvedCliConfig {
+	action: "run" | "check-permissions" | "help" | "version";
+	runtime: "bun" | "deno" | "node";
+	resolvedValues: Map<string, unknown>;
+	env: Record<string, string | undefined>;
+}
+
+function validateNumericCliArg(
+	flag: string,
+	schemaKey: string,
+	rawVal: string,
+): string {
+	const trimmed = rawVal.trim();
+	if (!trimmed) {
+		throw new CliArgumentError(
+			`Error: Invalid numeric value "${rawVal}" for ${flag}.`,
+		);
+	}
+	const num = Number(trimmed);
+	if (!Number.isFinite(num) || !Number.isInteger(num)) {
+		throw new CliArgumentError(
+			`Error: Invalid numeric value "${rawVal}" for ${flag}. Must be a finite integer.`,
+		);
+	}
+	if (PORT_SCHEMA_KEYS.has(schemaKey)) {
+		if (num < 1 || num > 65535) {
+			throw new CliArgumentError(
+				`Error: Invalid port "${rawVal}" for ${flag}. Must be between 1 and 65535.`,
+			);
+		}
+	} else if (NON_NEGATIVE_INT_KEYS.has(schemaKey)) {
+		if (num < 0) {
+			throw new CliArgumentError(
+				`Error: Invalid numeric value "${rawVal}" for ${flag}. Must be >= 0.`,
+			);
+		}
+	} else if (num < 1) {
+		throw new CliArgumentError(
+			`Error: Invalid numeric value "${rawVal}" for ${flag}. Must be >= 1.`,
+		);
+	}
+	return trimmed;
+}
+
 /**
- * Entrypoint for the CLI utility. Parses process arguments, executes
- * inline RBAC permission check diagnostic commands, or spawns the main MCP server
- * process with the resolved configuration variables and runtime environment.
+ * Parses CLI arguments and resolves configuration values with precedence:
+ * CLI flags > environment variables (first defined non-empty key) > schema defaults.
  */
-async function main(): Promise<void> {
+export function resolveCliConfig(
+	argv: string[],
+	baseEnv: Record<string, string | undefined> = process.env,
+): ResolvedCliConfig {
 	const schemas = [
 		serverSchema,
 		tlsSchema,
@@ -103,9 +181,9 @@ async function main(): Promise<void> {
 		uiSchema,
 	];
 	const cliFlagsMap = new Map<string, { schemaKey: string; item: any }>();
-	const resolvedValues = new Map<string, any>();
+	const resolvedValues = new Map<string, unknown>();
 
-	// Initialize with defaults and process.env overrides
+	// Initialize with defaults and env overrides
 	for (const schema of schemas) {
 		for (const [schemaKey, item] of Object.entries(schema)) {
 			if (!item.env) continue;
@@ -113,11 +191,21 @@ async function main(): Promise<void> {
 			const primaryEnvKey = envKeys[0];
 			if (!primaryEnvKey) continue;
 
-			// Priority 1: process.env
-			let val: any;
+			// Priority 1: env (first defined non-empty key wins; preserve "" for opt-out auth keys)
+			let val: unknown;
 			for (const envKey of envKeys) {
-				if (process.env[envKey] !== undefined) {
-					val = process.env[envKey];
+				const envVal = baseEnv[envKey];
+				if (envVal !== undefined && envVal !== "") {
+					val = envVal;
+					break;
+				}
+				if (
+					envKeys.length === 1 &&
+					envVal === "" &&
+					ALLOW_EMPTY_SINGLE_ENV.has(envKey)
+				) {
+					val = "";
+					break;
 				}
 			}
 
@@ -138,72 +226,158 @@ async function main(): Promise<void> {
 		}
 	}
 
-	let runtime = "bun";
+	let runtime: "bun" | "deno" | "node" = "bun";
 	let checkPermissionsOnly = false;
 
-	const args = process.argv;
-	for (let i = 2; i < args.length; i++) {
-		const arg = args[i];
+	for (let i = 2; i < argv.length; i++) {
+		const rawArg = argv[i];
+		const eqIdx = rawArg.startsWith("-") ? rawArg.indexOf("=") : -1;
+		const flag = eqIdx !== -1 ? rawArg.slice(0, eqIdx) : rawArg;
+		const inlineVal = eqIdx !== -1 ? rawArg.slice(eqIdx + 1) : undefined;
 
-		if (arg === "-c" || arg === "--check-permissions") {
+		if (flag === "-c" || flag === "--check-permissions") {
+			if (inlineVal !== undefined) {
+				throw new CliArgumentError(
+					`Error: Argument "${flag}" does not accept a value.`,
+				);
+			}
 			checkPermissionsOnly = true;
-		} else if (arg === "-r" || arg === "--runtime") {
-			const val = args[++i];
+		} else if (flag === "-r" || flag === "--runtime") {
+			const val = inlineVal !== undefined ? inlineVal : argv[++i];
 			if (!val || !["bun", "deno", "node"].includes(val)) {
-				console.error(
+				throw new CliArgumentError(
 					`Error: Invalid runtime engine "${val}". Must be: bun, deno, node.`,
 				);
-				process.exit(1);
 			}
-			runtime = val;
-		} else if (arg === "-h" || arg === "--help") {
-			printHelp();
-			process.exit(0);
+			runtime = val as "bun" | "deno" | "node";
+		} else if (flag === "-v" || flag === "--version") {
+			if (inlineVal !== undefined) {
+				throw new CliArgumentError(
+					`Error: Argument "${flag}" does not accept a value.`,
+				);
+			}
+			return {
+				action: "version",
+				runtime,
+				resolvedValues,
+				env: { ...baseEnv },
+			};
+		} else if (flag === "-h" || flag === "--help") {
+			return {
+				action: "help",
+				runtime,
+				resolvedValues,
+				env: { ...baseEnv },
+			};
 		} else {
-			const matched = cliFlagsMap.get(arg);
+			const matched = cliFlagsMap.get(flag);
 			if (matched) {
-				const { item } = matched;
+				const { schemaKey, item } = matched;
 				const envKeys = Array.isArray(item.env) ? item.env : [item.env];
 				const primaryEnvKey = envKeys[0];
 
 				if (typeof item.defaultVal === "boolean") {
-					resolvedValues.set(primaryEnvKey, true);
-				} else {
-					const val = args[++i];
-					if (val === undefined) {
-						console.error(`Error: Missing value for argument "${arg}".`);
-						process.exit(1);
+					if (inlineVal !== undefined) {
+						if (inlineVal !== "true" && inlineVal !== "false") {
+							throw new CliArgumentError(
+								`Error: Invalid boolean value "${inlineVal}" for ${flag}. Must be: true, false.`,
+							);
+						}
+						resolvedValues.set(primaryEnvKey, inlineVal === "true");
+					} else {
+						const next = argv[i + 1];
+						if (next === "true" || next === "false") {
+							i += 1;
+							resolvedValues.set(primaryEnvKey, next === "true");
+						} else {
+							resolvedValues.set(primaryEnvKey, true);
+						}
 					}
-					// Validate allowed values if specified as an array
+				} else {
+					const val = inlineVal !== undefined ? inlineVal : argv[++i];
+					if (val === undefined) {
+						throw new CliArgumentError(
+							`Error: Missing value for argument "${flag}".`,
+						);
+					}
+					let normalizedVal = val;
 					if (Array.isArray(item.allowed)) {
 						if (!item.allowed.includes(val)) {
-							console.error(
-								`Error: Invalid value "${val}" for ${arg}. Must be one of: ${item.allowed.join(", ")}.`,
+							throw new CliArgumentError(
+								`Error: Invalid value "${val}" for ${flag}. Must be one of: ${item.allowed.join(", ")}.`,
 							);
-							process.exit(1);
 						}
 					} else if (item.allowed === "Number") {
-						if (Number.isNaN(Number(val))) {
-							console.error(
-								`Error: Invalid numeric value "${val}" for ${arg}.`,
-							);
-							process.exit(1);
-						}
+						normalizedVal = validateNumericCliArg(flag, schemaKey, val);
 					}
-					resolvedValues.set(primaryEnvKey, val);
+					resolvedValues.set(primaryEnvKey, normalizedVal);
 				}
 			} else {
-				console.error(`Error: Unknown argument "${arg}".`);
-				printHelp();
-				process.exit(1);
+				throw new CliArgumentError(
+					`Error: Unknown argument "${rawArg}".`,
+					1,
+					true,
+				);
 			}
 		}
 	}
 
-	const mode = resolvedValues.get("MODE");
-	const namespace = resolvedValues.get("NAMESPACE");
+	const env: Record<string, string | undefined> = { ...baseEnv };
+	for (const [key, value] of resolvedValues.entries()) {
+		if (value !== undefined && value !== null) {
+			env[key] =
+				typeof value === "boolean" ? (value ? "true" : "false") : String(value);
+		}
+	}
 
-	if (checkPermissionsOnly) {
+	return {
+		action: checkPermissionsOnly ? "check-permissions" : "run",
+		runtime,
+		resolvedValues,
+		env,
+	};
+}
+
+/**
+ * Entrypoint for the CLI utility. Parses process arguments, executes
+ * inline RBAC permission check diagnostic commands, or spawns the main MCP server
+ * process with the resolved configuration variables and runtime environment.
+ */
+async function main(): Promise<void> {
+	let parsed: ResolvedCliConfig;
+	try {
+		parsed = resolveCliConfig(process.argv, process.env);
+	} catch (err) {
+		if (err instanceof CliArgumentError) {
+			console.error(err.message);
+			if (err.showHelp) {
+				printHelp();
+			}
+			process.exit(err.exitCode);
+		}
+		throw err;
+	}
+
+	if (parsed.action === "version") {
+		console.log(APP_VERSION);
+		process.exit(0);
+	}
+	if (parsed.action === "help") {
+		printHelp();
+		process.exit(0);
+	}
+
+	const { runtime, resolvedValues, env } = parsed;
+	for (const [key, value] of Object.entries(env)) {
+		if (value !== undefined) {
+			process.env[key] = value;
+		}
+	}
+
+	const mode = String(resolvedValues.get("MODE") ?? "cluster");
+	const namespace = String(resolvedValues.get("NAMESPACE") ?? "nogoo9");
+
+	if (parsed.action === "check-permissions") {
 		console.log(`==> Running Kubernetes RBAC permission diagnostics...`);
 		console.log(`    Access Mode: ${mode}`);
 		console.log(`    Namespace  : ${namespace}`);
@@ -262,20 +436,6 @@ async function main(): Promise<void> {
 		}
 	}
 
-	const env: Record<string, string | undefined> = {
-		...process.env,
-	};
-
-	for (const [key, value] of resolvedValues.entries()) {
-		if (value !== undefined && value !== null) {
-			if (typeof value === "boolean") {
-				env[key] = value ? "true" : "false";
-			} else {
-				env[key] = String(value);
-			}
-		}
-	}
-
 	let runCmd = "";
 	let runArgs: string[] = [];
 
@@ -311,12 +471,37 @@ async function main(): Promise<void> {
 		stdio: "inherit",
 	});
 
-	child.on("exit", (code) => {
+	child.on("error", (err) => {
+		console.error(`Error: Failed to start ${runCmd}: ${err.message}`);
+		process.exit(1);
+	});
+
+	child.on("exit", (code, signal) => {
+		if (signal) {
+			console.error(`Server process terminated by signal ${signal}`);
+			process.exit(1);
+		}
 		process.exit(code ?? 0);
 	});
 }
 
-main().catch((err) => {
-	console.error("CLI failure:", err);
-	process.exit(1);
-});
+function isMainModule(): boolean {
+	const entry = process.argv[1];
+	if (!entry) return false;
+	try {
+		const resolvedEntry = realpathSync(entry);
+		const resolvedSelf = realpathSync(__filename);
+		return process.platform === "win32"
+			? resolvedEntry.toLowerCase() === resolvedSelf.toLowerCase()
+			: resolvedEntry === resolvedSelf;
+	} catch {
+		return false;
+	}
+}
+
+if (isMainModule()) {
+	main().catch((err) => {
+		console.error("CLI failure:", err);
+		process.exit(1);
+	});
+}

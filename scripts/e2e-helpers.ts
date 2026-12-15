@@ -276,21 +276,26 @@ export async function withDeploymentEnv(
 	fn: () => Promise<void>,
 ): Promise<void> {
 	const dep = runKubectlJson(["get", "deployment", DEPLOYMENT_NAME, "-n", NS]);
-	const envList: Array<{ name: string; value?: string }> =
+	const envList: Array<{ name: string; value?: string; valueFrom?: unknown }> =
 		dep.spec?.template?.spec?.containers?.[0]?.env || [];
+	const containerName: string =
+		dep.spec?.template?.spec?.containers?.[0]?.name || "mcp";
 
 	const prevMap = new Map<string, string | null>();
+	const prevValueFromEntries: Array<{ name: string; valueFrom: unknown }> = [];
 	for (const key of Object.keys(patch)) {
 		const existing = envList.find((e) => e.name === key);
+		if (existing?.valueFrom !== undefined) {
+			prevValueFromEntries.push({
+				name: existing.name,
+				valueFrom: existing.valueFrom,
+			});
+			continue;
+		}
 		prevMap.set(key, existing?.value !== undefined ? existing.value : null);
 	}
 
-	const applyEnvPatch = async (targetMap: Record<string, string | null>) => {
-		const args = ["set", "env", `deployment/${DEPLOYMENT_NAME}`, "-n", NS];
-		for (const [k, v] of Object.entries(targetMap)) {
-			args.push(v === null ? `${k}-` : `${k}=${v}`);
-		}
-		runKubectl(args);
+	const waitForRollout = async () => {
 		runKubectl([
 			"rollout",
 			"status",
@@ -302,7 +307,18 @@ export async function withDeploymentEnv(
 		await waitForHealthzReady();
 	};
 
+	const applyEnvPatch = async (targetMap: Record<string, string | null>) => {
+		const entries = Object.entries(targetMap);
+		if (entries.length === 0) return;
+		const args = ["set", "env", `deployment/${DEPLOYMENT_NAME}`, "-n", NS];
+		for (const [k, v] of entries) {
+			args.push(v === null ? `${k}-` : `${k}=${v}`);
+		}
+		runKubectl(args);
+	};
+
 	await applyEnvPatch(patch);
+	await waitForRollout();
 	try {
 		await fn();
 	} finally {
@@ -311,5 +327,44 @@ export async function withDeploymentEnv(
 			restoreObj[k] = v;
 		}
 		await applyEnvPatch(restoreObj);
+		if (prevValueFromEntries.length > 0) {
+			const currentDep = runKubectlJson([
+				"get",
+				"deployment",
+				DEPLOYMENT_NAME,
+				"-n",
+				NS,
+			]);
+			const currentEnv: Array<{
+				name: string;
+				value?: string;
+				valueFrom?: unknown;
+			}> = currentDep.spec?.template?.spec?.containers?.[0]?.env || [];
+			const restoredNames = new Set(prevValueFromEntries.map((e) => e.name));
+			const mergedEnv = [
+				...currentEnv.filter((e) => !restoredNames.has(e.name)),
+				...prevValueFromEntries,
+			];
+			const patchPayload = JSON.stringify({
+				spec: {
+					template: {
+						spec: {
+							containers: [{ name: containerName, env: mergedEnv }],
+						},
+					},
+				},
+			});
+			runKubectl([
+				"patch",
+				"deployment",
+				DEPLOYMENT_NAME,
+				"-n",
+				NS,
+				"--type=strategic",
+				"-p",
+				patchPayload,
+			]);
+		}
+		await waitForRollout();
 	}
 }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type * as k8s from "@kubernetes/client-node";
+import * as k8s from "@kubernetes/client-node";
+import { createFakeK8s } from "~/test-utils/index.js";
 import { getAccessibleNamespaces, resolveNamespace } from "./config.js";
 
 describe("resolveNamespace", () => {
@@ -12,118 +13,94 @@ describe("resolveNamespace", () => {
 		);
 	});
 
-	test("cluster mode returns requested namespace if provided", () => {
+	test("cluster mode returns requested namespace if provided, else default namespace", () => {
 		expect(resolveNamespace("user-ns", "cluster", "default")).toBe("user-ns");
-	});
-
-	test("cluster mode returns default namespace if requested is undefined", () => {
 		expect(resolveNamespace(undefined, "cluster", "default")).toBe("default");
 	});
 });
 
 describe("getAccessibleNamespaces", () => {
 	test("namespaced mode immediately returns default namespace without API calls", async () => {
-		let listNamespaceCalled = false;
-		const mockCoreApi = {
-			listNamespace: async () => {
-				listNamespaceCalled = true;
-				return { items: [] };
-			},
-		} as unknown as k8s.CoreV1Api;
+		const fake = createFakeK8s({ namespaces: ["default", "other"] });
 
 		const result = await getAccessibleNamespaces(
-			mockCoreApi,
+			fake.coreApi,
 			"namespaced",
 			"default",
 		);
 		expect(result).toEqual(["default"]);
-		expect(listNamespaceCalled).toBe(false);
+		expect(fake.operations).toHaveLength(0);
 	});
 
-	test("cluster mode lists namespaces and filters by pod list permissions", async () => {
-		let listNamespaceCount = 0;
-		const podsListedNamespaces: string[] = [];
-
-		const mockCoreApi = {
-			listNamespace: async () => {
-				listNamespaceCount++;
-				return {
-					items: [
-						{ metadata: { name: "ns-allow" } },
-						{ metadata: { name: "ns-deny" } },
-						{ metadata: { name: "" } }, // filtered out
-					],
-				};
-			},
-			listNamespacedPod: async (param: { namespace: string }) => {
-				podsListedNamespaces.push(param.namespace);
-				if (param.namespace === "ns-deny") {
-					throw { response: { statusCode: 403 } };
-				}
-				return { items: [] };
-			},
-		} as unknown as k8s.CoreV1Api;
+	test("cluster mode lists namespaces and excludes namespaces where pod listing fails with 403, 401, or 500", async () => {
+		const fake = createFakeK8s({
+			namespaces: [
+				"ns-allow",
+				"ns-deny-403",
+				"ns-deny-401",
+				"ns-err-500",
+				{ metadata: { name: "" } },
+			],
+		});
+		fake.injectFault("listNamespacedPod", {
+			namespace: "ns-deny-403",
+			statusCode: 403,
+			message: "Forbidden",
+		});
+		fake.injectFault("listNamespacedPod", {
+			namespace: "ns-deny-401",
+			error: new k8s.ApiException(401, "Unauthorized", undefined, {}),
+		});
+		fake.injectFault("listNamespacedPod", {
+			namespace: "ns-err-500",
+			statusCode: 500,
+			message: "Internal Server Error",
+		});
 
 		const result = await getAccessibleNamespaces(
-			mockCoreApi,
+			fake.coreApi,
 			"cluster",
 			"default",
 		);
 		expect(result).toEqual(["ns-allow"]);
-		expect(listNamespaceCount).toBe(1);
-		expect(podsListedNamespaces).toEqual(["ns-allow", "ns-deny"]);
+		expect(
+			fake.operations
+				.filter((op) => op.op === "listNamespacedPod")
+				.map((op) => (op.args as { namespace: string }).namespace),
+		).toEqual(["ns-allow", "ns-deny-403", "ns-deny-401", "ns-err-500"]);
 	});
 
-	test("cluster mode lists namespaces and handles non-403 listNamespacedPod errors as allowed", async () => {
-		const mockCoreApi = {
-			listNamespace: async () => {
-				return {
-					items: [
-						{ metadata: { name: "ns-allow" } },
-						{ metadata: { name: "ns-err" } },
-					],
-				};
-			},
-			listNamespacedPod: async (param: { namespace: string }) => {
-				if (param.namespace === "ns-err") {
-					throw { response: { statusCode: 500 } };
-				}
-				return { items: [] };
-			},
-		} as unknown as k8s.CoreV1Api;
+	test("cluster mode falls back to default namespace if listNamespace returns 403 Forbidden (FakeK8sApiError or v1.4 ApiException)", async () => {
+		const fake = createFakeK8s();
+		fake.injectFault("listNamespace", {
+			statusCode: 403,
+			message: "Forbidden",
+			times: 1,
+		});
 
-		const result = await getAccessibleNamespaces(
-			mockCoreApi,
-			"cluster",
-			"default",
-		);
-		expect(result).toEqual(["ns-allow", "ns-err"]);
-	});
+		expect(
+			await getAccessibleNamespaces(fake.coreApi, "cluster", "default"),
+		).toEqual(["default"]);
 
-	test("cluster mode falls back to default namespace if listNamespace returns 403 Forbidden", async () => {
-		const mockCoreApi = {
-			listNamespace: async () => {
-				throw { response: { statusCode: 403 } };
-			},
-		} as unknown as k8s.CoreV1Api;
-
-		const result = await getAccessibleNamespaces(
-			mockCoreApi,
-			"cluster",
-			"default",
-		);
-		expect(result).toEqual(["default"]);
+		fake.injectFault("listNamespace", {
+			error: new k8s.ApiException(403, "Forbidden", undefined, {}),
+			times: 1,
+		});
+		expect(
+			await getAccessibleNamespaces(fake.coreApi, "cluster", "nogoo9"),
+		).toEqual(["nogoo9"]);
 	});
 
 	test("cluster mode throws non-403 listNamespace errors", async () => {
-		const mockCoreApi = {
-			listNamespace: async () => {
-				throw { response: { statusCode: 500 } };
-			},
-		} as unknown as k8s.CoreV1Api;
+		const fake = createFakeK8s();
+		fake.injectFault("listNamespace", {
+			statusCode: 500,
+			message: "Internal Server Error",
+			times: 1,
+		});
 
 		await expect(
-			getAccessibleNamespaces(mockCoreApi, "cluster", "default"),
-		).rejects.toEqual({ response: { statusCode: 500 } });
+			getAccessibleNamespaces(fake.coreApi, "cluster", "default"),
+		).rejects.toThrow("Internal Server Error");
 	});
 });

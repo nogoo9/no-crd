@@ -41,7 +41,7 @@ export interface ProxyRefreshAttemptResult {
 }
 
 export type NormalizeSubpathResult =
-	| { ok: true; subpath: string }
+	| { ok: true; subpath: string; encodedSubpath: string }
 	| { ok: false; status: 400 | 403; error: string };
 
 export type ProxyResolutionResult =
@@ -64,12 +64,16 @@ export type ProxyResolutionResult =
 	  }
 	| {
 			ok: false;
-			status: 400 | 401 | 403 | 404 | 500 | 503;
+			status: 400 | 401 | 403 | 404 | 405 | 500 | 503;
 			error: string;
 			message: string;
+			allowMethods?: string[];
 			requireAuthRedirect?: boolean;
 			invalidIdentityError?: InvalidUserIdentityError;
 			annotations?: Record<string, string>;
+			jwtPayload?: Record<string, unknown>;
+			rawToken?: string | null;
+			refreshed?: ProxyRefreshAttemptResult | null;
 	  };
 
 /**
@@ -103,6 +107,21 @@ export function selectActiveWorkspacePod(pods: k8s.V1Pod[]): k8s.V1Pod {
 }
 
 /**
+ * Builds the Kubernetes label selector for looking up workspace pods,
+ * enforcing `nogoo9/managed-by=nogoo9-spawner` when `MANAGED_ONLY=true` (ADR-008).
+ */
+export function buildWorkspaceLabelSelector(workspaceId: string): string {
+	const parts = [
+		`${ANNOTATION_KEYS.TYPE}=workspace`,
+		`${ANNOTATION_KEYS.WORKSPACE_ID}=${workspaceId}`,
+	];
+	if (config.k8s.managedOnly) {
+		parts.push(`${ANNOTATION_KEYS.MANAGED_BY}=nogoo9-spawner`);
+	}
+	return parts.join(",");
+}
+
+/**
  * Discovers the active workspace pod in a namespace by its workspace ID label.
  */
 export async function findWorkspacePod(
@@ -113,7 +132,7 @@ export async function findWorkspacePod(
 	if (!WORKSPACE_ID_REGEX.test(workspaceId)) {
 		return null;
 	}
-	const labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${workspaceId}`;
+	const labelSelector = buildWorkspaceLabelSelector(workspaceId);
 	const res = await coreApi.listNamespacedPod({
 		namespace: ns,
 		labelSelector,
@@ -124,10 +143,31 @@ export async function findWorkspacePod(
 	return selectActiveWorkspacePod(res.items);
 }
 
+function hasDangerousPathChars(value: string): boolean {
+	const lower = value.toLowerCase();
+	return (
+		lower.includes("%2e") ||
+		lower.includes("%2f") ||
+		lower.includes("%5c") ||
+		value.includes("\\") ||
+		/(^|\/)\.\.(\/|$)/.test(value)
+	);
+}
+
+function normalizePosixWithTrailingSlash(raw: string): string {
+	const rooted = raw.startsWith("/") ? raw : `/${raw}`;
+	let normalized = path.posix.normalize(rooted);
+	if (raw.endsWith("/") && normalized !== "/" && !normalized.endsWith("/")) {
+		normalized += "/";
+	}
+	return normalized;
+}
+
 /**
  * Strictly normalizes and validates a proxied workspace URL subpath, rejecting control
- * characters, malformed percent-encoding, encoded slashes/dots, backslashes, and `..`
+ * characters, malformed percent-encoding, multi-pass encoded slashes/dots, backslashes, and `..`
  * traversal attempts before any routing or API prefix matching occurs.
+ * Preserves valid raw URL percent-encoding (e.g. `%20`, `%23`, `%3F`) in `encodedSubpath`.
  */
 export function normalizeSubpath(
 	rawUrlPath: string,
@@ -148,17 +188,7 @@ export function normalizeSubpath(
 			? pathOnly.slice(stripPrefix.length) || "/"
 			: pathOnly || "/";
 
-	const lowerRaw = rawSubpath.toLowerCase();
-	if (
-		lowerRaw.includes("%252e") ||
-		lowerRaw.includes("%252f") ||
-		lowerRaw.includes("%255c") ||
-		lowerRaw.includes("%2e") ||
-		lowerRaw.includes("%2f") ||
-		lowerRaw.includes("%5c") ||
-		rawSubpath.includes("\\") ||
-		/(^|\/)\.\.(\/|$)/.test(rawSubpath)
-	) {
+	if (hasDangerousPathChars(rawSubpath)) {
 		return {
 			ok: false,
 			status: 403,
@@ -185,25 +215,63 @@ export function normalizeSubpath(
 		};
 	}
 
-	if (decoded.includes("\\") || /(^|\/)\.\.(\/|$)/.test(decoded)) {
+	if (hasDangerousPathChars(decoded)) {
 		return {
 			ok: false,
 			status: 403,
-			error: "Path traversal is forbidden",
+			error: "Path traversal or encoded separator is forbidden",
 		};
 	}
 
-	const rooted = decoded.startsWith("/") ? decoded : `/${decoded}`;
-	let normalized = path.posix.normalize(rooted);
-	if (
-		decoded.endsWith("/") &&
-		normalized !== "/" &&
-		!normalized.endsWith("/")
-	) {
-		normalized += "/";
+	// Iteratively decode additional percent-encoding passes (e.g. %25%32%65 -> %2e -> .)
+	let current = decoded;
+	for (let pass = 0; pass < 3; pass++) {
+		if (!/%[0-9a-f]{2}/i.test(current)) {
+			break;
+		}
+		let next: string;
+		try {
+			next = decodeURIComponent(current);
+		} catch {
+			// Literal '%' decoded from valid '%25' (e.g. '/file%25foo' -> '/file%foo')
+			break;
+		}
+		if (next === current) {
+			break;
+		}
+		if (/[\r\n\0]/.test(next)) {
+			return {
+				ok: false,
+				status: 400,
+				error: "Invalid control character in decoded URL path",
+			};
+		}
+		if (hasDangerousPathChars(next)) {
+			return {
+				ok: false,
+				status: 403,
+				error: "Path traversal or encoded separator is forbidden",
+			};
+		}
+		current = next;
 	}
 
-	return { ok: true, subpath: normalized };
+	const subpath = normalizePosixWithTrailingSlash(decoded);
+	const encodedSubpath = normalizePosixWithTrailingSlash(rawSubpath);
+
+	return { ok: true, subpath, encodedSubpath };
+}
+
+/**
+ * Canonicalizes an API path annotation (trims whitespace, ensures leading `/`,
+ * strips trailing slashes while preserving root `"/"`).
+ */
+export function normalizeApiPath(rawPath: string): string {
+	const trimmed = rawPath.trim();
+	if (!trimmed) return "/";
+	const withLeading = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+	const stripped = withLeading.replace(/\/+$/, "");
+	return stripped || "/";
 }
 
 /**
@@ -216,15 +284,23 @@ export function isCallerAuthorizedForVisibility(input: {
 	isAdmin: boolean;
 	jwtPayload: Record<string, unknown>;
 }): boolean {
-	const { visibility, podSub, userSub, isAdmin, jwtPayload } = input;
-	if (visibility === "internal") {
+	const { podSub, userSub, isAdmin, jwtPayload } = input;
+	const rawVisibility = (input.visibility || "").trim();
+	if (!rawVisibility) {
+		return userSub === podSub;
+	}
+	const lower = rawVisibility.toLowerCase();
+	if (lower === "internal") {
 		return true;
 	}
-	if (visibility === "admin") {
+	if (lower === "admin") {
 		return userSub === podSub || isAdmin;
 	}
-	if (visibility.startsWith("scope:")) {
-		const requiredScope = visibility.substring(6).trim();
+	if (lower.startsWith("scope:")) {
+		const requiredScope = rawVisibility.slice(6).trim();
+		if (!requiredScope) {
+			return false;
+		}
 		return hasRequiredScope(
 			jwtPayload,
 			requiredScope,
@@ -232,14 +308,25 @@ export function isCallerAuthorizedForVisibility(input: {
 			true,
 		);
 	}
-	if (visibility.startsWith("role:")) {
-		const requiredRole = visibility.substring(5).trim();
-		return hasRequiredRole(jwtPayload, requiredRole, config.auth.rolesJsonPath);
+	if (lower.startsWith("role:")) {
+		const requiredRole = rawVisibility.slice(5).trim();
+		if (!requiredRole) {
+			return false;
+		}
+		return hasRequiredRole(
+			jwtPayload,
+			requiredRole,
+			config.auth.rolesJsonPath,
+			true,
+		);
 	}
-	if (visibility === "private") {
+	if (lower === "private") {
 		return userSub === podSub;
 	}
-	const subjects = visibility.split(",").map((s) => s.trim());
+	const subjects = rawVisibility
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean);
 	return userSub === podSub || subjects.includes(userSub);
 }
 
@@ -303,6 +390,8 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 	workspaceId: string;
 	rawPath: string;
 	method: string;
+	isWebSocket?: boolean;
+	skipApiMatching?: boolean;
 	jwtPayload: Record<string, unknown> | undefined;
 	rawToken: string | null;
 	usedSessionCookie: boolean;
@@ -342,7 +431,7 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 			message: normalizedResult.error,
 		};
 	}
-	const subpath = normalizedResult.subpath;
+	const { subpath, encodedSubpath } = normalizedResult;
 
 	let pod: k8s.V1Pod;
 	let jwtPayload = input.jwtPayload;
@@ -353,7 +442,7 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 	try {
 		const res = await k8sContext.coreApi.listNamespacedPod({
 			namespace,
-			labelSelector: `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${workspaceId}`,
+			labelSelector: buildWorkspaceLabelSelector(workspaceId),
 		});
 
 		if (!res.items || res.items.length === 0) {
@@ -430,44 +519,93 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 		annotations[ANNOTATION_KEYS.WORKSPACE_AUTH_REQUIRE_TOKEN] === "true";
 
 	// Match API annotations longest-path-first using normalized subpath & method
-	const apis = parseWorkspaceApis(annotations);
+	const apis = input.skipApiMatching ? [] : parseWorkspaceApis(annotations);
 	const targetPortAnnotation = annotations[ANNOTATION_KEYS.WORKSPACE_PORT];
 	const workspacePort = String(
 		targetPortAnnotation || config.k8s.defaultWorkspacePort || "3000",
 	);
 	let port = workspacePort;
 	let matchedApi: WorkspaceApi | null = null;
+	let methodMismatchApis: WorkspaceApi[] = [];
+	let allowMethods: string[] = [];
 	let apiStripped = false;
-	let upstreamSubpath = subpath;
+	let upstreamSubpath = encodedSubpath;
 
-	const sortedApis = [...apis].sort((a, b) => b.path.length - a.path.length);
-	for (const api of sortedApis) {
-		const apiPathNoTrailingSlash = api.path.replace(/\/$/, "");
-		if (apiPathNoTrailingSlash !== "") {
-			const pathMatches =
-				subpath === apiPathNoTrailingSlash ||
-				subpath.startsWith(`${apiPathNoTrailingSlash}/`);
-			const allowedMethods = api.method
+	const upperMethod = method.toUpperCase();
+	const normalizedApis = apis.map((api) => ({
+		api,
+		apiPath: normalizeApiPath(api.path),
+	}));
+	normalizedApis.sort((a, b) => b.apiPath.length - a.apiPath.length);
+
+	const matchingByPath = normalizedApis.filter(({ apiPath }) =>
+		apiPath === "/"
+			? true
+			: subpath === apiPath || subpath.startsWith(`${apiPath}/`),
+	);
+
+	if (matchingByPath.length > 0) {
+		const longestPath = matchingByPath[0]!.apiPath;
+		const longestCandidates = matchingByPath.filter(
+			(item) => item.apiPath === longestPath,
+		);
+
+		const isMethodAllowed = (api: WorkspaceApi): boolean => {
+			const methods = api.method
 				? api.method
 						.split(",")
 						.map((m) => m.trim().toUpperCase())
 						.filter(Boolean)
 				: [];
-			const methodMatches =
-				allowedMethods.length === 0 ||
-				allowedMethods.includes("*") ||
-				allowedMethods.includes(method.toUpperCase());
-
-			if (pathMatches && methodMatches) {
-				matchedApi = api;
-				port = String(api.port);
-				if (port !== workspacePort) {
-					apiStripped = true;
-					upstreamSubpath =
-						subpath.substring(apiPathNoTrailingSlash.length) || "/";
-				}
-				break;
+			if (methods.length === 0 || methods.includes("*")) {
+				return true;
 			}
+			if (input.isWebSocket) {
+				return methods.some(
+					(m) => m === "WS" || m === "WEBSOCKET" || m === upperMethod,
+				);
+			}
+			return methods.includes(upperMethod);
+		};
+
+		const matchedEntry = longestCandidates.find(({ api }) =>
+			isMethodAllowed(api),
+		);
+		if (matchedEntry) {
+			matchedApi = matchedEntry.api;
+			port = String(matchedApi.port);
+			if (port !== workspacePort) {
+				apiStripped = true;
+				if (longestPath === "/") {
+					upstreamSubpath = encodedSubpath;
+				} else if (
+					encodedSubpath === longestPath ||
+					encodedSubpath.startsWith(`${longestPath}/`)
+				) {
+					upstreamSubpath = encodedSubpath.slice(longestPath.length) || "/";
+				} else {
+					const decodedRest = subpath.slice(longestPath.length) || "/";
+					upstreamSubpath =
+						decodedRest
+							.split("/")
+							.map((seg) => encodeURIComponent(seg))
+							.join("/") || "/";
+				}
+			}
+		} else {
+			methodMismatchApis = longestCandidates.map((c) => c.api);
+			const allowSet = new Set<string>();
+			for (const c of methodMismatchApis) {
+				if (c.method) {
+					for (const m of c.method
+						.split(",")
+						.map((item) => item.trim().toUpperCase())
+						.filter(Boolean)) {
+						allowSet.add(m);
+					}
+				}
+			}
+			allowMethods = Array.from(allowSet);
 		}
 	}
 
@@ -485,6 +623,146 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 				annotations,
 			};
 		}
+
+		if (!jwtPayload) {
+			return {
+				ok: false,
+				status: 401,
+				error: "Unauthorized",
+				message: input.authError
+					? `Unauthorized: ${input.authError.message}. Access token is missing, expired, or invalid.`
+					: "Unauthorized: Valid JWT token required. Please check your credentials/cookies.",
+				requireAuthRedirect: true,
+				annotations,
+			};
+		}
+
+		const authorizePayload = (
+			payload: Record<string, unknown>,
+			currentRefreshed: ProxyRefreshAttemptResult | null,
+			currentRawToken: string | null,
+		):
+			| { ok: true; userSub: string; isAdmin: boolean }
+			| ProxyResolutionResult => {
+			let resolvedAdmin = false;
+			let resolvedSub = "anonymous";
+			try {
+				resolvedAdmin = isAdminUser(payload);
+				resolvedSub = extractUserIdentity(payload, config.auth.subJsonPath);
+			} catch (err) {
+				if (err instanceof InvalidUserIdentityError) {
+					invalidIdentityError = err;
+					return {
+						ok: false,
+						status: 403,
+						error: "Forbidden",
+						message: err.message,
+						invalidIdentityError: err,
+						annotations,
+						...(currentRefreshed
+							? {
+									refreshed: currentRefreshed,
+									jwtPayload: payload,
+									rawToken: currentRawToken,
+								}
+							: {}),
+					};
+				}
+				return {
+					ok: false,
+					status: 401,
+					error: "Unauthorized",
+					message: `Failed to extract user identity from JWT: ${err instanceof Error ? err.message : String(err)}. Check AUTH_SUB_JSONPATH setting (currently: ${config.auth.subJsonPath}).`,
+					requireAuthRedirect: true,
+					annotations,
+				};
+			}
+
+			const routeAuth = checkRouteScopeAndRole(payload, method, resolvedAdmin);
+			if (!routeAuth.ok) {
+				return {
+					ok: false,
+					status: 403,
+					error: "Forbidden",
+					message: routeAuth.message,
+					annotations,
+					...(currentRefreshed
+						? {
+								refreshed: currentRefreshed,
+								jwtPayload: payload,
+								rawToken: currentRawToken,
+							}
+						: {}),
+				};
+			}
+
+			const podSub =
+				pod.metadata?.labels?.[ANNOTATION_KEYS.USER_SUB] ||
+				pod.metadata?.annotations?.[ANNOTATION_KEYS.USER_SUB];
+
+			let visibilityAuthorized = false;
+			let visibilityLabel = "private";
+			if (input.skipApiMatching) {
+				visibilityLabel = "private";
+				visibilityAuthorized = isCallerAuthorizedForVisibility({
+					visibility: "private",
+					podSub,
+					userSub: resolvedSub,
+					isAdmin: resolvedAdmin,
+					jwtPayload: payload,
+				});
+			} else if (methodMismatchApis.length > 0) {
+				visibilityLabel = methodMismatchApis
+					.map((a) => a.visibility ?? "private")
+					.join(" | ");
+				visibilityAuthorized = methodMismatchApis.some((api) =>
+					isCallerAuthorizedForVisibility({
+						visibility: api.visibility ?? "private",
+						podSub,
+						userSub: resolvedSub,
+						isAdmin: resolvedAdmin,
+						jwtPayload: payload,
+					}),
+				);
+			} else {
+				visibilityLabel = matchedApi?.visibility ?? "private";
+				visibilityAuthorized = isCallerAuthorizedForVisibility({
+					visibility: visibilityLabel,
+					podSub,
+					userSub: resolvedSub,
+					isAdmin: resolvedAdmin,
+					jwtPayload: payload,
+				});
+			}
+
+			if (!visibilityAuthorized) {
+				return {
+					ok: false,
+					status: 403,
+					error: "Forbidden",
+					message: `Access Denied: Visibility mode is "${visibilityLabel}". Owner: "${podSub || "none"}", Caller: "${resolvedSub}".`,
+					annotations,
+					...(currentRefreshed
+						? {
+								refreshed: currentRefreshed,
+								jwtPayload: payload,
+								rawToken: currentRawToken,
+							}
+						: {}),
+				};
+			}
+
+			return { ok: true, userSub: resolvedSub, isAdmin: resolvedAdmin };
+		};
+
+		// Authorize session/token identity BEFORE calling attemptRefresh() so unauthorized callers
+		// do not trigger or burn a rotated refresh token at the IdP.
+		const preAuth = authorizePayload(jwtPayload, null, rawToken);
+		if (!preAuth.ok) {
+			return preAuth;
+		}
+		userSub = preAuth.userSub;
+		isAdmin = preAuth.isAdmin;
 
 		if (requireToken && !rawToken) {
 			if (input.usedSessionCookie && input.attemptRefresh) {
@@ -513,6 +791,12 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 				if (refreshed) {
 					jwtPayload = refreshed.jwtPayload;
 					rawToken = refreshed.token;
+					const postAuth = authorizePayload(jwtPayload, refreshed, rawToken);
+					if (!postAuth.ok) {
+						return postAuth;
+					}
+					userSub = postAuth.userSub;
+					isAdmin = postAuth.isAdmin;
 				}
 			}
 			if (!rawToken) {
@@ -527,75 +811,18 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 				};
 			}
 		}
+	}
 
-		if (!jwtPayload) {
-			return {
-				ok: false,
-				status: 401,
-				error: "Unauthorized",
-				message: input.authError
-					? `Unauthorized: ${input.authError.message}. Access token is missing, expired, or invalid.`
-					: "Unauthorized: Valid JWT token required. Please check your credentials/cookies.",
-				requireAuthRedirect: true,
-				annotations,
-			};
-		}
-
-		try {
-			isAdmin = isAdminUser(jwtPayload);
-			userSub = extractUserIdentity(jwtPayload, config.auth.subJsonPath);
-		} catch (err) {
-			if (err instanceof InvalidUserIdentityError) {
-				invalidIdentityError = err;
-				return {
-					ok: false,
-					status: 403,
-					error: "Forbidden",
-					message: err.message,
-					invalidIdentityError: err,
-					annotations,
-				};
-			}
-			return {
-				ok: false,
-				status: 401,
-				error: "Unauthorized",
-				message: `Failed to extract user identity from JWT: ${err instanceof Error ? err.message : String(err)}. Check AUTH_SUB_JSONPATH setting (currently: ${config.auth.subJsonPath}).`,
-				requireAuthRedirect: true,
-				annotations,
-			};
-		}
-
-		const routeAuth = checkRouteScopeAndRole(jwtPayload, method, isAdmin);
-		if (!routeAuth.ok) {
-			return {
-				ok: false,
-				status: 403,
-				error: "Forbidden",
-				message: routeAuth.message,
-				annotations,
-			};
-		}
-
-		const visibility = matchedApi?.visibility ?? "private";
-		const podSub = pod.metadata?.labels?.[ANNOTATION_KEYS.USER_SUB];
-		if (
-			!isCallerAuthorizedForVisibility({
-				visibility,
-				podSub,
-				userSub,
-				isAdmin,
-				jwtPayload,
-			})
-		) {
-			return {
-				ok: false,
-				status: 403,
-				error: "Forbidden",
-				message: `Access Denied: Visibility mode is "${visibility}". Owner: "${podSub || "none"}", Caller: "${userSub}".`,
-				annotations,
-			};
-		}
+	if (methodMismatchApis.length > 0) {
+		return {
+			ok: false,
+			status: 405,
+			error: "Method Not Allowed",
+			message: `Method "${upperMethod}" is not allowed for path "${subpath}".`,
+			allowMethods,
+			annotations,
+			...(refreshed ? { refreshed, jwtPayload, rawToken } : {}),
+		};
 	}
 
 	if (pod.status?.phase !== "Running") {
@@ -605,6 +832,7 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 			error: "Service Unavailable",
 			message: `Workspace is not running. Current pod phase is "${pod.status?.phase || "Unknown"}". Waiting for pod to start.`,
 			annotations,
+			...(refreshed ? { refreshed, jwtPayload, rawToken } : {}),
 		};
 	}
 
@@ -617,6 +845,7 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 			message:
 				"Workspace IP address not assigned yet by Kubernetes cluster scheduler.",
 			annotations,
+			...(refreshed ? { refreshed, jwtPayload, rawToken } : {}),
 		};
 	}
 
@@ -639,17 +868,32 @@ export async function authorizeAndResolveWorkspaceProxy(input: {
 		subpath,
 		upstreamPath,
 		rewrittenUrl,
-		jwtPayload,
-		rawToken,
+		jwtPayload: isNoAuth ? undefined : jwtPayload,
+		rawToken: isNoAuth ? null : rawToken,
 		userSub,
 		isAdmin,
 		refreshed,
 	};
 }
 
+function flattenCookieValues(value: string | string[]): string[] {
+	const entries = Array.isArray(value) ? value : [value];
+	const parts: string[] = [];
+	for (const entry of entries) {
+		for (const seg of String(entry).split(";")) {
+			const trimmed = seg.trim();
+			if (trimmed) {
+				parts.push(trimmed);
+			}
+		}
+	}
+	return parts;
+}
+
 /**
  * Sanitizes incoming request headers before forwarding to workspace pods and injects
  * verified caller identity / workspace JWT headers only according to workspace mode.
+ * Never injects identity or credential headers on `no-auth` workspaces.
  */
 export function buildSanitizedUpstreamHeaders(input: {
 	incomingHeaders: Record<string, string | string[] | undefined>;
@@ -658,39 +902,42 @@ export function buildSanitizedUpstreamHeaders(input: {
 	rawToken?: string | null;
 	isAdmin?: boolean;
 }): Record<string, string> {
+	const isNoAuth = isWorkspaceAuthModeEnabled(
+		input.annotations || {},
+		"no-auth",
+	);
+	const injectHeaders =
+		!isNoAuth &&
+		(config.auth.enabled ||
+			isWorkspaceAuthModeEnabled(input.annotations || {}, "inject-headers"));
+
 	const headers: Record<string, string> = {};
+	const keptCookies: string[] = [];
 
 	for (const [key, value] of Object.entries(input.incomingHeaders)) {
 		if (value === undefined) continue;
 		const lower = key.toLowerCase();
 		if (FORBIDDEN_STRIPPED_HEADERS.has(lower)) continue;
-		if (lower === "authorization" && !input.rawToken) continue;
+		if (lower === "authorization") continue;
 
-		const strVal = Array.isArray(value) ? value.join(", ") : String(value);
 		if (lower === "cookie") {
-			const keptCookies = strVal
-				.split(";")
-				.map((part) => part.trim())
-				.filter((part) => {
-					if (!part) return false;
-					const eqIdx = part.indexOf("=");
-					const cookieName = (
-						eqIdx !== -1 ? part.slice(0, eqIdx) : part
-					).trim();
-					return !NOCR_COOKIE_NAMES.has(cookieName);
-				});
-			if (keptCookies.length > 0) {
-				headers[key] = keptCookies.join("; ");
+			for (const part of flattenCookieValues(value)) {
+				const eqIdx = part.indexOf("=");
+				const cookieName = (eqIdx !== -1 ? part.slice(0, eqIdx) : part).trim();
+				if (!NOCR_COOKIE_NAMES.has(cookieName.toLowerCase())) {
+					keptCookies.push(part);
+				}
 			}
 			continue;
 		}
 
+		const strVal = Array.isArray(value) ? value.join(", ") : String(value);
 		headers[key] = strVal;
 	}
 
-	const injectHeaders =
-		config.auth.enabled ||
-		isWorkspaceAuthModeEnabled(input.annotations || {}, "inject-headers");
+	if (keptCookies.length > 0) {
+		headers.cookie = keptCookies.join("; ");
+	}
 
 	if (injectHeaders) {
 		if (input.jwtPayload) {

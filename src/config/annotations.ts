@@ -31,6 +31,7 @@ export const ANNOTATION_KEYS = {
 	WORKSPACE_AUTH_REQUIRE_TOKEN: "nogoo9/auth-require-token",
 	ALLOWED_ROLES: "nogoo9/allowed-roles",
 	ALLOWED_SCOPES: "nogoo9/allowed-scopes",
+	LAST_UPGRADE_ERROR: "nogoo9/last-upgrade-error",
 } as const;
 
 export const ANNOTATION_METADATA: AnnotationParam[] = [

@@ -24,11 +24,13 @@ export function base64urlDecode(str: string): string {
 	while (base64.length % 4) {
 		base64 += "=";
 	}
-	// Support cross-runtime base64 decoding (Buffer in Node/Bun, atob in Deno/Browser)
+	// Support cross-runtime UTF-8 base64 decoding (Buffer in Node/Bun, TextDecoder in Deno/Browser)
 	if (typeof Buffer !== "undefined") {
 		return Buffer.from(base64, "base64").toString("utf8");
 	}
-	return atob(base64);
+	const binary = atob(base64);
+	const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+	return new TextDecoder().decode(bytes);
 }
 
 /**
@@ -71,6 +73,7 @@ let jwksCache: JWK[] = [];
 let jwksCacheTimestamp = 0;
 let jwksCacheUri = "";
 let jwksLastForceRefreshTimestamp = 0;
+let inflightJwksFetch: Promise<JWK[]> | null = null;
 const JWKS_CACHE_TTL = 300_000; // 5 minutes
 const JWKS_FORCE_REFRESH_COOLDOWN = 10_000; // 10 seconds
 
@@ -82,9 +85,18 @@ export function _resetJwksCacheForTesting(): void {
 	jwksCacheTimestamp = 0;
 	jwksCacheUri = "";
 	jwksLastForceRefreshTimestamp = 0;
+	inflightJwksFetch = null;
 }
 
 function isJwkCompatibleWithAlg(jwk: JWK, alg: "RS256" | "ES256"): boolean {
+	if (jwk.use !== undefined && jwk.use !== "sig") {
+		return false;
+	}
+	if (jwk.key_ops !== undefined) {
+		if (!Array.isArray(jwk.key_ops) || !jwk.key_ops.includes("verify")) {
+			return false;
+		}
+	}
 	if (alg === "RS256") {
 		return jwk.kty === "RSA" && (!jwk.alg || jwk.alg === "RS256");
 	}
@@ -105,13 +117,16 @@ async function fetchJwks(
 		jwksCacheTimestamp = 0;
 		jwksLastForceRefreshTimestamp = 0;
 		jwksCacheUri = jwksUri;
+		inflightJwksFetch = null;
 	}
 
 	if (forceRefresh) {
-		if (now - jwksLastForceRefreshTimestamp < JWKS_FORCE_REFRESH_COOLDOWN) {
+		if (
+			jwksCache.length > 0 &&
+			now - jwksLastForceRefreshTimestamp < JWKS_FORCE_REFRESH_COOLDOWN
+		) {
 			return jwksCache;
 		}
-		jwksLastForceRefreshTimestamp = now;
 	} else if (
 		jwksCache.length > 0 &&
 		now - jwksCacheTimestamp < JWKS_CACHE_TTL
@@ -119,53 +134,65 @@ async function fetchJwks(
 		return jwksCache;
 	}
 
-	try {
-		if (jwksUri.startsWith("http://") || jwksUri.startsWith("https://")) {
-			const res = await fetch(jwksUri, {
-				signal: AbortSignal.timeout(5000),
-			});
-			if (!res.ok) throw new Error(`HTTP ${res.status}`);
-			const data = await res.json();
-			if (data && Array.isArray(data.keys)) {
-				jwksCache = data.keys;
-				jwksCacheTimestamp = now;
-				return jwksCache;
-			}
-		} else {
-			const { readFileSync } = await import("node:fs");
-			let filePath = jwksUri;
-			if (jwksUri.startsWith("file://")) {
-				try {
-					const { fileURLToPath } = await import("node:url");
-					filePath = fileURLToPath(jwksUri);
-				} catch {
-					filePath = jwksUri.substring(7);
-					if (process.platform === "win32" && filePath.startsWith("/")) {
-						filePath = filePath.substring(1);
+	if (inflightJwksFetch) {
+		return inflightJwksFetch;
+	}
+
+	inflightJwksFetch = (async () => {
+		const hadKeysBefore = jwksCache.length > 0;
+		try {
+			let data: any = null;
+			if (jwksUri.startsWith("http://") || jwksUri.startsWith("https://")) {
+				const res = await fetch(jwksUri, {
+					signal: AbortSignal.timeout(5000),
+				});
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+				data = await res.json();
+			} else {
+				const { readFileSync } = await import("node:fs");
+				let filePath = jwksUri;
+				if (jwksUri.startsWith("file://")) {
+					try {
+						const { fileURLToPath } = await import("node:url");
+						filePath = fileURLToPath(jwksUri);
+					} catch {
+						filePath = jwksUri.substring(7);
+						if (process.platform === "win32" && filePath.startsWith("/")) {
+							filePath = filePath.substring(1);
+						}
 					}
 				}
+				const content = readFileSync(filePath, "utf-8");
+				data = JSON.parse(content);
 			}
-			const content = readFileSync(filePath, "utf-8");
-			const data = JSON.parse(content);
+
 			if (data && Array.isArray(data.keys)) {
+				const fetchedAt = Date.now();
 				jwksCache = data.keys;
-				jwksCacheTimestamp = now;
+				jwksCacheTimestamp = fetchedAt;
+				if (forceRefresh && (hadKeysBefore || data.keys.length > 0)) {
+					jwksLastForceRefreshTimestamp = fetchedAt;
+				}
 				return jwksCache;
 			}
+			return jwksCache;
+		} catch (err) {
+			logger.error("Failed to fetch JWKS from {jwksUri}: {error}", {
+				jwksUri,
+				error: err,
+			});
+			return jwksCache;
+		} finally {
+			inflightJwksFetch = null;
 		}
-		return [];
-	} catch (err) {
-		logger.error("Failed to fetch JWKS from {jwksUri}: {error}", {
-			jwksUri,
-			error: err,
-		});
-		return jwksCache;
-	}
+	})();
+
+	return inflightJwksFetch;
 }
 
 /**
  * Normalizes and checks if a requested resource URL is allowed under a configured resource URL.
- * Follows the standard MCP checkResourceAllowed logic.
+ * Follows the standard MCP checkResourceAllowed logic with strict path-boundary matching.
  */
 export function checkResourceAllowed({
 	requestedResource,
@@ -174,22 +201,89 @@ export function checkResourceAllowed({
 	requestedResource: string;
 	configuredResource: string;
 }): boolean {
+	if (
+		typeof requestedResource !== "string" ||
+		typeof configuredResource !== "string"
+	) {
+		return false;
+	}
 	try {
 		const reqUrl = new URL(requestedResource);
 		const confUrl = new URL(configuredResource);
+		if (reqUrl.username || reqUrl.password) {
+			return false;
+		}
 		if (reqUrl.protocol.toLowerCase() !== confUrl.protocol.toLowerCase()) {
 			return false;
 		}
 		if (reqUrl.host.toLowerCase() !== confUrl.host.toLowerCase()) {
 			return false;
 		}
-		const reqPath = `${reqUrl.pathname.replace(/\/$/, "")}/`;
-		const confPath = `${confUrl.pathname.replace(/\/$/, "")}/`;
-		return reqPath.startsWith(confPath);
+		const reqPath = reqUrl.pathname.replace(/\/+$/, "") || "/";
+		const confPath = confUrl.pathname.replace(/\/+$/, "") || "/";
+		if (confPath === "/") {
+			return reqPath === "/" || reqPath.startsWith("/");
+		}
+		return reqPath === confPath || reqPath.startsWith(`${confPath}/`);
 	} catch (_) {
-		const normReq = requestedResource.trim().replace(/\/$/, "").toLowerCase();
-		const normConf = configuredResource.trim().replace(/\/$/, "").toLowerCase();
-		return normReq === normConf;
+		const normReq = requestedResource.trim().replace(/\/+$/, "").toLowerCase();
+		const normConf = configuredResource
+			.trim()
+			.replace(/\/+$/, "")
+			.toLowerCase();
+		return normReq !== "" && normReq === normConf;
+	}
+}
+
+/**
+ * Typed error raised when a JWT's `aud` claim fails audience validation.
+ */
+export class TokenAudienceError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "TokenAudienceError";
+	}
+}
+
+/**
+ * Validates only the audience (`aud`) claim of an already-verified JWT payload
+ * against `config.auth.audience || expectedAudience`.
+ */
+export function validateTokenAudience(
+	payload: unknown,
+	expectedAudience?: string,
+): void {
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+		throw new TokenAudienceError("Invalid token payload");
+	}
+	const claims = payload as Record<string, unknown>;
+	const targetAudience = config.auth.audience || expectedAudience;
+	if (!targetAudience) {
+		return;
+	}
+	if (claims.aud === undefined || claims.aud === null) {
+		throw new TokenAudienceError(
+			"Token is missing required audience (aud) claim",
+		);
+	}
+	const rawAudiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+	if (
+		rawAudiences.length === 0 ||
+		rawAudiences.some((a) => typeof a !== "string" || a.trim() === "")
+	) {
+		throw new TokenAudienceError("Invalid token audience (aud) claim");
+	}
+	const audiences = rawAudiences as string[];
+	const allowed = audiences.some((a) =>
+		checkResourceAllowed({
+			requestedResource: a,
+			configuredResource: targetAudience,
+		}),
+	);
+	if (!allowed) {
+		throw new TokenAudienceError(
+			`Token audience '${String(claims.aud)}' does not match expected audience: ${targetAudience}`,
+		);
 	}
 }
 
@@ -197,6 +291,9 @@ function validateTokenClaims(
 	payload: any,
 	opts: { requireExp: boolean; expectedAudience?: string },
 ): void {
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+		throw new Error("Invalid token payload");
+	}
 	const now = Math.floor(Date.now() / 1000);
 
 	if (payload.exp !== undefined && payload.exp !== null) {
@@ -227,26 +324,7 @@ function validateTokenClaims(
 		);
 	}
 
-	const targetAudience = config.auth.audience || opts.expectedAudience;
-	if (targetAudience) {
-		if (!payload.aud) {
-			throw new Error("Token is missing required audience (aud) claim");
-		}
-		const audiences: string[] = Array.isArray(payload.aud)
-			? payload.aud
-			: [payload.aud];
-		const allowed = audiences.some((a) =>
-			checkResourceAllowed({
-				requestedResource: a,
-				configuredResource: targetAudience,
-			}),
-		);
-		if (!allowed) {
-			throw new Error(
-				`Token audience '${payload.aud}' does not match expected audience: ${targetAudience}`,
-			);
-		}
-	}
+	validateTokenAudience(payload, opts.expectedAudience);
 }
 
 /**
@@ -292,7 +370,7 @@ export async function verifyToken(
 		}
 
 		const data = await response.json();
-		if (!data || data.active !== true) {
+		if (data?.active !== true) {
 			throw new Error("Token is not active");
 		}
 
@@ -307,6 +385,12 @@ export async function verifyToken(
 	}
 	const header = JSON.parse(base64urlDecode(parts[0]));
 	const payload = JSON.parse(base64urlDecode(parts[1]));
+	if (!header || typeof header !== "object" || Array.isArray(header)) {
+		throw new Error("Invalid token header");
+	}
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+		throw new Error("Invalid token payload");
+	}
 	const signature = parts[2];
 
 	// 2.1 Validate signature if required
@@ -494,10 +578,11 @@ export function hasRequiredScope(
 	jwtPayload: unknown,
 	requiredScope?: string,
 	jsonPathExpr = "$.scope",
-	_strict?: boolean,
+	strict = false,
 ): boolean {
-	if (!requiredScope) {
-		return true;
+	const trimmedScope = requiredScope?.trim();
+	if (!trimmedScope) {
+		return !strict;
 	}
 	if (!jwtPayload || typeof jwtPayload !== "object") {
 		return false;
@@ -508,17 +593,33 @@ export function hasRequiredScope(
 		return false;
 	}
 
-	if (userScopes.includes(requiredScope)) {
+	if (userScopes.includes(trimmedScope)) {
 		return true;
 	}
 
-	const adminScope = config.auth.requiredAdminScope;
-	if (adminScope && userScopes.includes(adminScope)) {
-		return true;
-	}
+	if (!strict) {
+		const adminScope = config.auth.requiredAdminScope;
+		const readScope = config.auth.requiredReadScope;
+		const writeScope = config.auth.requiredWriteScope;
 
-	if (requiredScope === "nogoo9:read" && userScopes.includes("nogoo9:write")) {
-		return true;
+		if (
+			adminScope &&
+			userScopes.includes(adminScope) &&
+			(trimmedScope === readScope ||
+				trimmedScope === writeScope ||
+				trimmedScope === adminScope)
+		) {
+			return true;
+		}
+
+		if (
+			readScope &&
+			writeScope &&
+			trimmedScope === readScope &&
+			userScopes.includes(writeScope)
+		) {
+			return true;
+		}
 	}
 
 	return false;
@@ -548,26 +649,30 @@ export function hasRequiredRole(
 	jwtPayload: unknown,
 	requiredRole?: string,
 	jsonPathExpr = "$.realm_access.roles",
+	strict = false,
 ): boolean {
-	if (!requiredRole) {
-		return true;
+	const trimmedRole = requiredRole?.trim();
+	if (!trimmedRole) {
+		return !strict;
 	}
 	if (!jwtPayload || typeof jwtPayload !== "object") {
 		return false;
 	}
 
-	// Admins always bypass role checks
-	const adminRole = config.auth.adminRole;
-	const adminJsonPath = config.auth.rolesJsonPath;
-	if (extractAdminRole(jwtPayload, adminJsonPath, adminRole)) {
-		return true;
+	// Full admin-role bypass only when not in strict check mode
+	if (!strict) {
+		const adminRole = config.auth.adminRole;
+		const adminJsonPath = config.auth.rolesJsonPath;
+		if (extractAdminRole(jwtPayload, adminJsonPath, adminRole)) {
+			return true;
+		}
 	}
 
 	const userRoles = extractUserRoles(jwtPayload, jsonPathExpr);
 	if (userRoles.length === 0) {
-		return requiredRole === config.auth.defaultRole;
+		return !strict && trimmedRole === config.auth.defaultRole;
 	}
-	return userRoles.includes(requiredRole);
+	return userRoles.includes(trimmedRole);
 }
 
 /**
@@ -734,7 +839,7 @@ export function verifyTemplateAccessOrThrow(
 		if (allowedRoles.length > 0) {
 			const rolesJsonPath = config.auth.rolesJsonPath;
 			const hasRole = allowedRoles.some((role) =>
-				hasRequiredRole(jwtPayload, role, rolesJsonPath),
+				hasRequiredRole(jwtPayload, role, rolesJsonPath, true),
 			);
 			if (!hasRole) {
 				throw new Error(
@@ -753,7 +858,7 @@ export function verifyTemplateAccessOrThrow(
 		if (allowedScopes.length > 0) {
 			const scopeJsonPath = config.auth.scopeJsonPath;
 			const hasScope = allowedScopes.some((scope) =>
-				hasRequiredScope(jwtPayload, scope, scopeJsonPath),
+				hasRequiredScope(jwtPayload, scope, scopeJsonPath, true),
 			);
 			if (!hasScope) {
 				throw new Error(

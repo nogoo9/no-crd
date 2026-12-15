@@ -219,4 +219,52 @@ describe("HTTP/SSE Server - MCP Lifecycle, Docs Traversal, CORS, & TrustProxy", 
 			await app.close();
 		}
 	});
+
+	test("handleWebRequest ignores spoofed forwarding headers when TRUST_PROXY=false and honors them when enabled", async () => {
+		for (const trustProxyVal of [undefined, "false", "0"]) {
+			if (trustProxyVal === undefined) {
+				delete process.env.TRUST_PROXY;
+			} else {
+				process.env.TRUST_PROXY = trustProxyVal;
+			}
+			const resp = await handleWebRequest(
+				new Request(
+					"http://internal.service:3000/.well-known/oauth-protected-resource",
+					{
+						method: "GET",
+						headers: {
+							"x-forwarded-host": "evil.attacker.com",
+							"x-forwarded-proto": "https",
+							"x-forwarded-for": "1.2.3.4",
+							"x-forwarded-port": "443",
+							"x-real-ip": "1.2.3.4",
+							forwarded: "for=1.2.3.4;host=evil.attacker.com;proto=https",
+						},
+					},
+				),
+			);
+			expect(resp.status).toBe(200);
+			expect(((await resp.json()) as any).resource).toBe(
+				"http://internal.service:3000",
+			);
+		}
+
+		process.env.TRUST_PROXY = "true";
+		const trustedResp = await handleWebRequest(
+			new Request(
+				"http://internal.service:3000/.well-known/oauth-protected-resource",
+				{
+					method: "GET",
+					headers: {
+						"x-forwarded-host": "gateway.example.com",
+						"x-forwarded-proto": "https",
+					},
+				},
+			),
+		);
+		expect(trustedResp.status).toBe(200);
+		expect(((await trustedResp.json()) as any).resource).toBe(
+			"https://gateway.example.com",
+		);
+	});
 });

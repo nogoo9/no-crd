@@ -59,6 +59,73 @@ describe("mergeContainersByName", () => {
 		const result = mergeContainersByName(base, [{ name: "a", image: "A" }]);
 		expect(result[1].image).toBe("b");
 	});
+
+	test("deep-merges volumeMounts, envFrom, and resources sub-keys without clobbering base entries", () => {
+		const base = [
+			{
+				name: "app",
+				image: "node:20",
+				volumeMounts: [
+					{ name: "data", mountPath: "/data", readOnly: false },
+					{ name: "config", mountPath: "/etc/app", readOnly: true },
+				],
+				envFrom: [
+					{ configMapRef: { name: "base-cm" } },
+					{ secretRef: { name: "base-secret" } },
+				],
+				resources: {
+					requests: { cpu: "100m", memory: "256Mi" },
+					limits: { cpu: "500m", memory: "512Mi" },
+				},
+			},
+		];
+		const overrides = [
+			{
+				name: "app",
+				volumeMounts: [
+					{ name: "data", mountPath: "/data", readOnly: true },
+					{ name: "cache", mountPath: "/cache" },
+				],
+				envFrom: [{ configMapRef: { name: "extra-cm" } }],
+				resources: {
+					requests: { memory: "1Gi" },
+					limits: { cpu: "2" },
+				},
+			},
+		];
+
+		const result = mergeContainersByName(base, overrides);
+		expect(result[0].volumeMounts).toEqual([
+			{ name: "data", mountPath: "/data", readOnly: true },
+			{ name: "config", mountPath: "/etc/app", readOnly: true },
+			{ name: "cache", mountPath: "/cache" },
+		]);
+		expect(result[0].envFrom).toEqual([
+			{ configMapRef: { name: "base-cm" } },
+			{ secretRef: { name: "base-secret" } },
+			{ configMapRef: { name: "extra-cm" } },
+		]);
+		expect(result[0].resources).toEqual({
+			requests: { cpu: "100m", memory: "1Gi" },
+			limits: { cpu: "2", memory: "512Mi" },
+		});
+	});
+
+	test("appends unmatched override containers and strips prototype-pollution keys", () => {
+		const pollutedOverride = JSON.parse(
+			'[{"name":"app","__proto__":{"polluted":true},"constructor":"bad","prototype":"bad"},{"name":"sidecar","image":"busybox","__proto__":{"x":1}}]',
+		);
+		const result = mergeContainersByName(
+			[{ name: "app", image: "nginx" }],
+			pollutedOverride,
+		);
+		expect(result).toHaveLength(2);
+		expect(result[1]).toEqual({ name: "sidecar", image: "busybox" });
+		expect(Object.hasOwn(result[0], "__proto__")).toBe(false);
+		expect(Object.hasOwn(result[0], "constructor")).toBe(false);
+		expect(Object.hasOwn(result[0], "prototype")).toBe(false);
+		expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+	});
 });
 
 describe("mergeTopLevel", () => {
@@ -85,5 +152,20 @@ describe("mergeTopLevel", () => {
 		const result = mergeTopLevel(base, overrides);
 		expect(result.labels).toEqual({ k: "v" });
 		expect(result.annotations).toEqual({});
+	});
+
+	test("strips __proto__, constructor, and prototype keys in mergeTopLevel", () => {
+		const malicious = JSON.parse(
+			'{"__proto__":{"polluted":true},"constructor":"bad","prototype":"bad","labels":{"__proto__":"bad","ok":"1"},"annotations":{"constructor":"bad","note":"hi"}}',
+		);
+		const result = mergeTopLevel({}, malicious);
+		expect(Object.hasOwn(result, "__proto__")).toBe(false);
+		expect(Object.hasOwn(result, "constructor")).toBe(false);
+		expect(Object.hasOwn(result, "prototype")).toBe(false);
+		expect(Object.hasOwn(result.labels ?? {}, "__proto__")).toBe(false);
+		expect(Object.hasOwn(result.annotations ?? {}, "constructor")).toBe(false);
+		expect(result.labels).toEqual({ ok: "1" });
+		expect(result.annotations).toEqual({ note: "hi" });
+		expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 	});
 });

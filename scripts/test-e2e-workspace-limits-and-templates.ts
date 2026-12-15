@@ -20,7 +20,13 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { fetchToken, makeMcpCall, NS, runKubectl } from "./e2e-helpers.js";
+import {
+	fetchToken,
+	makeMcpCall,
+	NS,
+	runKubectl,
+	withDeploymentEnv,
+} from "./e2e-helpers.js";
 
 interface TestTokens {
 	readToken: string;
@@ -227,36 +233,79 @@ async function testTemplateAnnotations(tokens: TestTokens) {
 
 async function testWorkspaceQuota(tokens: TestTokens) {
 	console.log(
-		"\n[2/2] Testing Non-Admin Concurrent Workspace Quota (MAX_WORKSPACES_PER_USER)...",
+		"\n[2/2] Testing Non-Admin Concurrent Workspace Quota (MAX_WORKSPACES_PER_USER=1)...",
 	);
 
-	// Test spawning workspace when quota is configured
-	console.log(
-		"  - Spawning initial workspace 'e2e-limit-ws-1' as writeuser...",
-	);
-	const spawn1 = await makeMcpCall(tokens.writeToken, "tools/call", {
-		name: "spawn_workspace",
-		arguments: {
-			id: "e2e-limit-ws-1",
-			spec: {
-				containers: [
-					{
-						name: "agent",
-						image: "tsl0922/ttyd:latest",
-						command: ["ttyd", "-W", "-p", "7681", "/bin/sh"],
-					},
-				],
+	const quotaSpec = {
+		containers: [
+			{
+				name: "agent",
+				image: "tsl0922/ttyd:latest",
+				command: ["ttyd", "-W", "-p", "7681", "/bin/sh"],
 			},
-		},
-	});
-	if (spawn1.data?.result?.isError) {
+		],
+	};
+
+	await withDeploymentEnv({ MAX_WORKSPACES_PER_USER: "1" }, async () => {
 		console.log(
-			"    Note: spawn_workspace returned:",
-			JSON.stringify(spawn1.data),
+			"  - Spawning initial workspace 'e2e-limit-ws-1' as writeuser (limit=1)...",
 		);
-	} else {
-		console.log("    ✅ Initial workspace spawned successfully.");
-	}
+		const spawn1 = await makeMcpCall(tokens.writeToken, "tools/call", {
+			name: "spawn_workspace",
+			arguments: {
+				id: "e2e-limit-ws-1",
+				spec: quotaSpec,
+			},
+		});
+		if (spawn1.status !== 200 || spawn1.data?.result?.isError) {
+			throw new Error(
+				`Expected initial workspace spawn under quota=1 to succeed, got: ${JSON.stringify(spawn1)}`,
+			);
+		}
+		console.log("    ✅ Initial workspace 'e2e-limit-ws-1' spawned.");
+
+		console.log(
+			"  - Attempting 2nd workspace 'e2e-limit-ws-2' as writeuser (expected Forbidden)...",
+		);
+		const spawn2 = await makeMcpCall(tokens.writeToken, "tools/call", {
+			name: "spawn_workspace",
+			arguments: {
+				id: "e2e-limit-ws-2",
+				spec: quotaSpec,
+			},
+		});
+		const spawn2ErrText = JSON.stringify(spawn2.data || "");
+		if (
+			spawn2.data?.result?.isError !== true ||
+			!/forbidden|maximum allowed concurrent workspace limit/i.test(
+				spawn2ErrText,
+			)
+		) {
+			throw new Error(
+				`Expected Forbidden quota limit error on 2nd workspace spawn, got: ${JSON.stringify(spawn2)}`,
+			);
+		}
+		console.log(
+			"    ✅ 2nd workspace spawn by writeuser correctly blocked by quota.",
+		);
+
+		console.log(
+			"  - Verifying admin bypasses MAX_WORKSPACES_PER_USER quota...",
+		);
+		const adminSpawn = await makeMcpCall(tokens.adminToken, "tools/call", {
+			name: "spawn_workspace",
+			arguments: {
+				id: "e2e-admin-limit-ws",
+				spec: quotaSpec,
+			},
+		});
+		if (adminSpawn.status !== 200 || adminSpawn.data?.result?.isError) {
+			throw new Error(
+				`Expected admin to bypass workspace quota limit, got: ${JSON.stringify(adminSpawn)}`,
+			);
+		}
+		console.log("    ✅ Admin successfully bypassed quota limit.");
+	});
 }
 
 async function main() {

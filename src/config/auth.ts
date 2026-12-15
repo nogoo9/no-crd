@@ -14,7 +14,7 @@ function parsePositiveIntEnv(
 		return defaultVal;
 	}
 	const parsed = Number(val);
-	if (!Number.isFinite(parsed) || parsed <= 0) {
+	if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0) {
 		logger.warn(
 			"Invalid positive numeric configuration for {label}: {val}. Falling back to default {defaultVal}.",
 			{ label, val, defaultVal },
@@ -125,7 +125,7 @@ export const authSchema = {
 		description:
 			"Expected token audience. Falls back to `OAUTH_CLIENT_ID` if set.",
 		get value(): string | undefined {
-			return getEnv(this.env) ?? getEnv("OAUTH_CLIENT_ID");
+			return getEnv(["JWT_AUDIENCE", "OAUTH_CLIENT_ID"]);
 		},
 	} satisfies SchemaItem<string | undefined>,
 
@@ -182,7 +182,7 @@ export const authSchema = {
 		allowed: "String",
 		description: "Role name signifying administrator access.",
 		get value(): string {
-			return getEnv(this.env) ?? this.defaultVal;
+			return getEnv(this.env, { allowEmpty: true }) ?? this.defaultVal;
 		},
 	} satisfies SchemaItem<string>,
 
@@ -194,7 +194,7 @@ export const authSchema = {
 		description:
 			"OAuth scope required for read operations. If not set, read scope check is bypassed.",
 		get value(): string | undefined {
-			return getEnv(this.env) ?? this.defaultVal;
+			return getEnv(this.env, { allowEmpty: true }) ?? this.defaultVal;
 		},
 	} satisfies SchemaItem<string | undefined>,
 
@@ -206,7 +206,7 @@ export const authSchema = {
 		description:
 			"OAuth scope required for write/mutation operations. If not set, write scope check is bypassed.",
 		get value(): string | undefined {
-			return getEnv(this.env) ?? this.defaultVal;
+			return getEnv(this.env, { allowEmpty: true }) ?? this.defaultVal;
 		},
 	} satisfies SchemaItem<string | undefined>,
 
@@ -218,7 +218,7 @@ export const authSchema = {
 		description:
 			"OAuth scope required for administrator operations. If not set, admin scope check is bypassed.",
 		get value(): string | undefined {
-			return getEnv(this.env) ?? this.defaultVal;
+			return getEnv(this.env, { allowEmpty: true }) ?? this.defaultVal;
 		},
 	} satisfies SchemaItem<string | undefined>,
 
@@ -247,7 +247,7 @@ export const authSchema = {
 		description:
 			"User role required for read operations. If not set, read role check is bypassed.",
 		get value(): string | undefined {
-			return getEnv(this.env) ?? this.defaultVal;
+			return getEnv(this.env, { allowEmpty: true }) ?? this.defaultVal;
 		},
 	} satisfies SchemaItem<string | undefined>,
 
@@ -259,7 +259,7 @@ export const authSchema = {
 		description:
 			"User role required for write/mutation operations. If not set, write role check is bypassed.",
 		get value(): string | undefined {
-			return getEnv(this.env) ?? this.defaultVal;
+			return getEnv(this.env, { allowEmpty: true }) ?? this.defaultVal;
 		},
 	} satisfies SchemaItem<string | undefined>,
 
@@ -340,7 +340,7 @@ export const authSchema = {
 		description:
 			"HMAC secret key used to sign stateless session cookies. Falls back to `JWT_SECRET` if not configured.",
 		get value(): string {
-			return getEnv(this.env) ?? getEnv("JWT_SECRET") ?? this.defaultVal;
+			return getEnv(["PROXY_SESSION_SECRET", "JWT_SECRET"]) ?? this.defaultVal;
 		},
 	} satisfies SchemaItem<string>,
 
@@ -432,7 +432,7 @@ export const authSchema = {
 		allowed: "String",
 		description: "Fallback role if the token does not provide scopes/roles.",
 		get value(): string {
-			return getEnv(this.env) ?? this.defaultVal;
+			return getEnv(this.env, { allowEmpty: true }) ?? this.defaultVal;
 		},
 	} satisfies SchemaItem<string>,
 
@@ -445,7 +445,16 @@ export const authSchema = {
 			"Maximum number of concurrent active workspaces a non-admin user can own (0 for unlimited).",
 		get value(): number {
 			const val = getEnv(this.env);
-			return val ? Number(val) : this.defaultVal;
+			if (val === undefined) return this.defaultVal;
+			const parsed = Number(val);
+			if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+				logger.warn(
+					"Invalid MAX_WORKSPACES_PER_USER value: {val}. Falling back to default {defaultVal}.",
+					{ val, defaultVal: this.defaultVal },
+				);
+				return this.defaultVal;
+			}
+			return parsed;
 		},
 	} satisfies SchemaItem<number>,
 };

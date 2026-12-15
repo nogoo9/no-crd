@@ -55,10 +55,16 @@ export async function readTemplateMap(
 		name,
 		ns,
 	});
-	return await coreApi.readNamespacedConfigMap({
+	const cm = await coreApi.readNamespacedConfigMap({
 		name,
 		namespace: ns,
 	});
+	if (cm.metadata?.labels?.[ANNOTATION_KEYS.POD_TEMPLATE] !== "true") {
+		throw new Error(
+			`ConfigMap "${name}" in namespace "${ns}" is not a pod template (missing label ${TEMPLATE_LABEL})`,
+		);
+	}
+	return cm;
 }
 
 /**
@@ -73,13 +79,24 @@ export function parseTemplateRef(
 	ref: string,
 	defaultNs: string,
 ): { ns: string; name: string } {
-	const stripped = ref.replace(/^pod-template:\/\//, "");
+	if (typeof ref !== "string" || !ref.trim()) {
+		throw new Error(`Invalid template reference: "${String(ref)}"`);
+	}
+	const stripped = ref.replace(/^pod-template:\/\//, "").trim();
+	if (!stripped) {
+		throw new Error(`Invalid template reference: "${ref}"`);
+	}
 	const slash = stripped.indexOf("/");
 	let parsed: { ns: string; name: string };
 	if (slash === -1) {
 		parsed = { ns: defaultNs, name: stripped };
 	} else {
-		parsed = { ns: stripped.slice(0, slash), name: stripped.slice(slash + 1) };
+		const ns = stripped.slice(0, slash).trim();
+		const name = stripped.slice(slash + 1).trim();
+		if (!ns || !name || name.includes("/")) {
+			throw new Error(`Invalid template reference: "${ref}"`);
+		}
+		parsed = { ns, name };
 	}
 	logger.debug(
 		"Parsed template reference '{ref}' -> namespace: '{ns}', name: '{name}'",

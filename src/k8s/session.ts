@@ -15,6 +15,7 @@ import {
 	validateK8sLabelSub,
 } from "~/auth/index.js";
 import { config } from "~/config/index.js";
+import { getK8sError } from "./errors.js";
 
 const logger = getLogger(["nogoo9", "session"]);
 
@@ -63,10 +64,105 @@ export function getSessionKeySource(): SessionKeySource {
 }
 
 /**
- * Normalizes socket/pod IP addresses by stripping IPv4-mapped IPv6 prefixes.
+ * Normalizes socket/pod IP addresses by stripping IPv4-mapped IPv6 prefixes,
+ * zone suffixes, and canonicalizing IPv6 formatting.
  */
-function normalizeIp(ip: string | undefined | null): string {
-	return (ip ?? "").trim().replace(/^::ffff:/i, "");
+export function normalizeIp(ip: string | undefined | null): string {
+	let cleaned = (ip ?? "").trim().replace(/^::ffff:/i, "");
+	const zoneIdx = cleaned.indexOf("%");
+	if (zoneIdx !== -1) {
+		cleaned = cleaned.slice(0, zoneIdx);
+	}
+	if (!cleaned) return "";
+	if (cleaned.includes(":")) {
+		const bare = cleaned.replace(/^\[|\]$/g, "");
+		try {
+			return new URL(`http://[${bare}]/`).hostname
+				.replace(/^\[|\]$/g, "")
+				.toLowerCase();
+		} catch {
+			return bare.toLowerCase();
+		}
+	}
+	return cleaned;
+}
+
+/**
+ * Formats an HTTP URL targeting a pod IP, bracketing IPv6 addresses.
+ */
+export function formatPeerUrl(
+	ip: string,
+	port: number,
+	path = "/internal/session-key",
+): string {
+	const normalized = normalizeIp(ip);
+	const host =
+		normalized.includes(":") && !normalized.startsWith("[")
+			? `[${normalized}]`
+			: normalized;
+	return `http://${host}:${port}${path}`;
+}
+
+const FATAL_CONTAINER_REASONS = new Set([
+	"CrashLoopBackOff",
+	"ImagePullBackOff",
+	"ErrImagePull",
+	"CreateContainerConfigError",
+	"RunContainerError",
+	"InvalidImageName",
+]);
+
+/**
+ * Returns `true` if any init or regular container on the pod is in a fatal
+ * waiting or terminated error state.
+ */
+function hasFatalContainerError(pod: k8s.V1Pod): boolean {
+	const containerStatuses = [
+		...(pod.status?.initContainerStatuses ?? []),
+		...(pod.status?.containerStatuses ?? []),
+	];
+	for (const cs of containerStatuses) {
+		const waitingReason = cs.state?.waiting?.reason;
+		const terminatedReason = cs.state?.terminated?.reason;
+		if (
+			(waitingReason && FATAL_CONTAINER_REASONS.has(waitingReason)) ||
+			(terminatedReason && FATAL_CONTAINER_REASONS.has(terminatedReason))
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Checks whether a pod is a healthy, non-terminating, non-workspace controller
+ * candidate for peer session-key discovery (Running, valid podIP, no fatal
+ * waiting/terminated container errors). Does NOT require `Ready=True` so
+ * simultaneously booting replicas (serving 503 on `/healthz` per ADR-022)
+ * can still deterministically elect a leader without split-brain.
+ */
+function isHealthyControllerPodForPeerDiscovery(pod: k8s.V1Pod): boolean {
+	if (
+		!pod.metadata?.name ||
+		pod.metadata.deletionTimestamp ||
+		isWorkspacePod(pod) ||
+		pod.status?.phase !== "Running" ||
+		!normalizeIp(pod.status?.podIP)
+	) {
+		return false;
+	}
+	return !hasFatalContainerError(pod);
+}
+
+/**
+ * Returns `true` when the pod reports `Ready=True` in `status.conditions`.
+ */
+function isPodReady(pod: k8s.V1Pod): boolean {
+	return Boolean(
+		pod.status?.conditions?.some(
+			(c) => c.type === "Ready" && c.status === "True",
+		),
+	);
 }
 
 /**
@@ -97,10 +193,17 @@ async function resolvePeerLabelSelector(
 				namespace,
 			});
 			const appLabel = me.metadata?.labels?.app;
+			const k8sNameLabel = me.metadata?.labels?.["app.kubernetes.io/name"];
 			if (appLabel) {
 				labelSelector = `app=${appLabel}`;
 				logger.info(
 					"Dynamic peer discovery: derived labelSelector '{selector}' from pod's own metadata",
+					{ selector: labelSelector },
+				);
+			} else if (k8sNameLabel) {
+				labelSelector = `app.kubernetes.io/name=${k8sNameLabel}`;
+				logger.info(
+					"Dynamic peer discovery: derived labelSelector '{selector}' from app.kubernetes.io/name label",
 					{ selector: labelSelector },
 				);
 			}
@@ -142,15 +245,25 @@ export async function resolveSessionSecretFromEnvOrStore(
 				namespace,
 			});
 			const encoded = existing.data?.[SESSION_SECRET_DATA_KEY];
-			if (encoded) {
-				cachedSessionKey = Buffer.from(encoded, "base64").toString("utf-8");
+			const decoded = encoded
+				? Buffer.from(encoded, "base64").toString("utf-8")
+				: "";
+			if (decoded) {
+				cachedSessionKey = decoded;
 				cachedSessionKeySource = "secret";
 				logger.info("Session key resolved from Kubernetes Secret");
 				return cachedSessionKey;
 			}
+			logger.warn(
+				"Session key Secret '{name}' exists in namespace '{namespace}' but has missing or empty '{key}' data; falling back",
+				{
+					name: SESSION_SECRET_NAME,
+					namespace,
+					key: SESSION_SECRET_DATA_KEY,
+				},
+			);
 		} catch (err: unknown) {
-			const status = (err as { response?: { statusCode?: number } }).response
-				?.statusCode;
+			const status = getK8sError(err).statusCode;
 			if (status === 404) {
 				// Secret doesn't exist — try to create it
 				const newKey = randomBytes(32).toString("hex");
@@ -174,9 +287,7 @@ export async function resolveSessionSecretFromEnvOrStore(
 					});
 					return cachedSessionKey;
 				} catch (createErr: unknown) {
-					const createStatus = (
-						createErr as { response?: { statusCode?: number } }
-					).response?.statusCode;
+					const createStatus = getK8sError(createErr).statusCode;
 					if (createStatus === 409) {
 						// Race condition — another replica created it first
 						try {
@@ -185,10 +296,11 @@ export async function resolveSessionSecretFromEnvOrStore(
 								namespace,
 							});
 							const winnerKey = raceWinner.data?.[SESSION_SECRET_DATA_KEY];
-							if (winnerKey) {
-								cachedSessionKey = Buffer.from(winnerKey, "base64").toString(
-									"utf-8",
-								);
+							const decodedWinner = winnerKey
+								? Buffer.from(winnerKey, "base64").toString("utf-8")
+								: "";
+							if (decodedWinner) {
+								cachedSessionKey = decodedWinner;
 								cachedSessionKeySource = "secret";
 								logger.info(
 									"Session key resolved from Kubernetes Secret (409 retry)",
@@ -232,6 +344,8 @@ export async function resolveSessionSecretWithPeers(
 ): Promise<string> {
 	if (cachedSessionKey) return cachedSessionKey;
 
+	let adoptedFromPeer = false;
+
 	// Step 4: Peer discovery with deterministic leader election and retry polling
 	if (coreApi) {
 		try {
@@ -251,14 +365,11 @@ export async function resolveSessionSecretWithPeers(
 					labelSelector,
 				});
 
-				const activePods = (podList.items ?? []).filter(
-					(p) =>
-						p.metadata?.name &&
-						!p.metadata.deletionTimestamp &&
-						p.status?.phase !== "Failed" &&
-						p.status?.phase !== "Succeeded" &&
-						!isWorkspacePod(p),
+				const healthyPods = (podList.items ?? []).filter(
+					isHealthyControllerPodForPeerDiscovery,
 				);
+				const readyPods = healthyPods.filter(isPodReady);
+				const activePods = readyPods.length > 0 ? readyPods : healthyPods;
 
 				activePods.sort((a, b) => {
 					const aTime = a.metadata?.creationTimestamp
@@ -275,7 +386,7 @@ export async function resolveSessionSecretWithPeers(
 				const oldestPodName = oldestPod?.metadata?.name;
 
 				if (!oldestPodName || oldestPodName === myPodName) {
-					// We are the oldest active pod (leader) or the list is empty (should not happen normally)
+					// We are the oldest active pod (leader) or no candidate peers exist yet
 					logger.info(
 						"This pod '{name}' is the oldest active pod (leader). Proceeding to generate new session key.",
 						{ name: myPodName },
@@ -283,39 +394,36 @@ export async function resolveSessionSecretWithPeers(
 					break;
 				}
 
-				// We are a follower. Find all active older pods that are Running and have a podIP.
+				// We are a follower. Find all candidate pods older than us.
 				const myIndex = activePods.findIndex(
 					(p) => p.metadata?.name === myPodName,
 				);
-				// If we are not in the list for some reason, consider all active pods as older
-				const olderPods = activePods
-					.slice(0, myIndex === -1 ? activePods.length : myIndex)
-					.filter((p) => p.status?.phase === "Running" && p.status?.podIP);
+				// If we are not in the candidate list yet, consider all candidate pods as older peers
+				const olderPods = activePods.slice(
+					0,
+					myIndex === -1 ? activePods.length : myIndex,
+				);
 
 				for (const peer of olderPods) {
 					const peerIP = peer.status?.podIP;
 					const peerName = peer.metadata?.name;
+					if (!peerIP) continue;
 					try {
-						const res = await fetch(
-							`http://${peerIP}:${internalPort}/internal/session-key`,
-							{
-								headers: { "X-Nogoo9-Internal": namespace },
-								signal: AbortSignal.timeout(1000),
-							},
-						);
+						const res = await fetch(formatPeerUrl(peerIP, internalPort), {
+							headers: { "X-Nogoo9-Internal": namespace },
+							signal: AbortSignal.timeout(1000),
+						});
 						if (res.ok) {
 							const data = (await res.json()) as { key?: string };
 							if (data.key) {
 								cachedSessionKey = data.key;
 								cachedSessionKeySource = "peer";
+								adoptedFromPeer = true;
 								logger.info(
 									"Session key adopted from peer pod '{peer}' (attempt {attempt})",
 									{ peer: peerName, attempt },
 								);
-								if (onKeyReady) {
-									await onKeyReady();
-								}
-								return cachedSessionKey;
+								break;
 							}
 						}
 					} catch (err) {
@@ -324,6 +432,10 @@ export async function resolveSessionSecretWithPeers(
 							{ peer: peerName, attempt, error: err },
 						);
 					}
+				}
+
+				if (adoptedFromPeer) {
+					break;
 				}
 
 				// If we are not the leader and could not fetch the key, wait and retry
@@ -342,12 +454,15 @@ export async function resolveSessionSecretWithPeers(
 		}
 	}
 
-	// Step 5: In-memory random key
-	cachedSessionKey = randomBytes(32).toString("hex");
-	cachedSessionKeySource = "memory";
-	logger.warn(
-		"Session key generated in-memory. Multi-replica deployments should set PROXY_SESSION_SECRET for consistent sessions.",
-	);
+	if (!adoptedFromPeer) {
+		// Step 5: In-memory random key
+		cachedSessionKey = randomBytes(32).toString("hex");
+		cachedSessionKeySource = "memory";
+		logger.warn(
+			"Session key generated in-memory. Multi-replica deployments should set PROXY_SESSION_SECRET for consistent sessions.",
+		);
+	}
+
 	if (onKeyReady) {
 		await onKeyReady();
 	}
@@ -414,9 +529,9 @@ export async function getActiveSiblingPodIps(
 	for (const pod of podList.items ?? []) {
 		if (
 			pod.metadata?.deletionTimestamp ||
-			pod.status?.phase === "Failed" ||
-			pod.status?.phase === "Succeeded" ||
-			isWorkspacePod(pod)
+			pod.status?.phase !== "Running" ||
+			isWorkspacePod(pod) ||
+			hasFatalContainerError(pod)
 		) {
 			continue;
 		}

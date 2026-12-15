@@ -1,21 +1,31 @@
-// Ensure global browser primitives exist for Bun runtime microtasks
-if (typeof (globalThis as any).File === "undefined") {
-	(globalThis as any).File = class File {};
-}
-
 import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 describe("Bundled Admin UI", () => {
-	const uiPath = join(process.cwd(), "dist", "ui", "index.html");
+	const uiDir = join(process.cwd(), "dist", "ui");
+	const uiPath = join(uiDir, "index.html");
+	const errorPath = join(uiDir, "error.html");
 
-	test("dist/ui/index.html exists and contains essential HTML structure", () => {
+	if (!existsSync(uiPath) || !existsSync(errorPath)) {
+		execFileSync(process.execPath, ["run", "scripts/build-ui.ts"], {
+			stdio: "pipe",
+		});
+	}
+
+	test("dist/ui/index.html and dist/ui/error.html exist with essential HTML structure", () => {
 		expect(existsSync(uiPath)).toBe(true);
 		const html = readFileSync(uiPath, "utf-8");
 		expect(html).toContain("<!DOCTYPE html>");
 		expect(html).toContain('<div id="root"></div>');
 		expect(html).toContain('<script type="module">');
+
+		expect(existsSync(errorPath)).toBe(true);
+		const errHtml = readFileSync(errorPath, "utf-8");
+		expect(errHtml).toContain("<!DOCTYPE html>");
+		expect(errHtml).toContain("encodeURIComponent(savedCustomTheme)");
+		expect(errHtml).toContain("/api/v1/themes/");
 	});
 
 	test("bundled JavaScript has valid syntax and no top-level export statements", () => {

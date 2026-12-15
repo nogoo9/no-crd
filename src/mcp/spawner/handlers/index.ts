@@ -8,19 +8,27 @@ import { ANNOTATION_KEYS, config } from "~/config/index.js";
 import {
 	applySpawnerAnnotations,
 	assertNoReservedPodLabels,
+	assertSafeNonAdminPodSpec,
 	createPodFromArgs,
-	DEFAULT_NAMESPACE,
 	errorResult,
+	getAccessibleNamespaces,
+	isNotFound,
 	type K8sContext,
-	MODE,
 	mergeContainersByName,
+	mergeTopLevel,
+	type PodCreateArgs,
 	PodSpecSchema,
 	parseSpecString,
 	provisionServiceAccount,
-	requestContextStore,
 	resolveNamespace,
 	verifyTemplateAccessOrThrow,
 } from "~/k8s/index.js";
+import {
+	assertSafeNonAdminTemplateAnnotations,
+	resolveActiveJwt,
+	sanitizeStringRecord,
+	sanitizeTemplatePodLabels,
+} from "~/mcp/shared.js";
 import {
 	buildWorkspaceDetails,
 	getTemplateLatestVersion,
@@ -32,13 +40,46 @@ import { upgradeWorkspaceInner } from "~/mcp/spawner/upgrade.js";
 
 const logger = getLogger(["nogoo9", "mcp-spawner"]);
 
-function resolveActiveJwt(
-	jwtPayload: Record<string, unknown> | undefined,
-): Record<string, unknown> | undefined {
-	const store = requestContextStore.getStore();
-	return config.auth.enabled
-		? store?.jwtPayload
-		: jwtPayload || store?.jwtPayload;
+const userSpawnLocksByApi = new WeakMap<object, Map<string, Promise<void>>>();
+
+async function withUserSpawnLock<T>(
+	lockScope: object,
+	userSub: string,
+	fn: () => Promise<T>,
+): Promise<T> {
+	let locks = userSpawnLocksByApi.get(lockScope);
+	if (!locks) {
+		locks = new Map<string, Promise<void>>();
+		userSpawnLocksByApi.set(lockScope, locks);
+	}
+	const prev = locks.get(userSub) ?? Promise.resolve();
+	let release!: () => void;
+	const current = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const queued = prev.then(() => current);
+	locks.set(userSub, queued);
+	try {
+		await prev;
+		return await fn();
+	} finally {
+		release();
+		if (locks.get(userSub) === queued) {
+			locks.delete(userSub);
+		}
+	}
+}
+
+function toIsoString(val: unknown): string {
+	if (!val) return "";
+	if (val instanceof Date) {
+		return Number.isNaN(val.getTime()) ? "" : val.toISOString();
+	}
+	if (typeof val === "string") {
+		const d = new Date(val);
+		return Number.isNaN(d.getTime()) ? val : d.toISOString();
+	}
+	return String(val);
 }
 
 function assertValidWorkspaceId(id: string): void {
@@ -57,7 +98,11 @@ export function listWorkspacesHandler(k8sContext: K8sContext) {
 		namespace?: string;
 		jwtPayload?: Record<string, unknown>;
 	}) => {
-		const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+		const ns = resolveNamespace(
+			namespace,
+			config.k8s.mode,
+			config.k8s.namespace,
+		);
 		const activeJwtPayload = resolveActiveJwt(jwtPayload);
 		logger.info(
 			"Tool list_workspaces called in namespace {namespace} (authEnabled: {authEnabled})",
@@ -152,7 +197,11 @@ export function spawnWorkspaceHandler(k8sContext: K8sContext) {
 		jwtPayload?: Record<string, unknown>;
 		userSub?: string;
 	}) => {
-		const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+		const ns = resolveNamespace(
+			namespace,
+			config.k8s.mode,
+			config.k8s.namespace,
+		);
 		const activeJwtPayload = resolveActiveJwt(jwtPayload);
 		logger.info(
 			"Tool spawn_workspace called for workspace ID {id} in namespace {namespace}",
@@ -190,170 +239,250 @@ export function spawnWorkspaceHandler(k8sContext: K8sContext) {
 				userSub = targetUserSub;
 			}
 
-			// Check workspace ID uniqueness
-			const existingPods = await k8sContext.coreApi.listNamespacedPod({
-				namespace: ns,
-				labelSelector: `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${id}`,
-			});
-			if (existingPods.items && existingPods.items.length > 0) {
-				throw new Error(`Workspace with ID "${id}" already exists`);
-			}
+			const createdPod = await withUserSpawnLock(
+				k8sContext.coreApi,
+				userSub,
+				async () => {
+					// Check workspace ID uniqueness
+					const existingPods = await k8sContext.coreApi.listNamespacedPod({
+						namespace: ns,
+						labelSelector: `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${id}`,
+					});
+					if (existingPods.items && existingPods.items.length > 0) {
+						throw new Error(`Workspace with ID "${id}" already exists`);
+					}
 
-			// Check concurrent workspace quota for non-admin users
-			const maxWorkspaces = config.auth.maxWorkspacesPerUser;
-			if (maxWorkspaces > 0 && !authCtx.isAdmin) {
-				const userPods = await k8sContext.coreApi.listNamespacedPod({
-					namespace: ns,
-					labelSelector: `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.USER_SUB}=${userSub}`,
-				});
-				const activeWorkspaceIds = new Set<string>();
-				for (const pod of userPods.items || []) {
-					const phase = pod.status?.phase;
-					if (phase !== "Succeeded" && phase !== "Failed") {
-						const wsId = pod.metadata?.labels?.[ANNOTATION_KEYS.WORKSPACE_ID];
-						if (wsId) {
-							activeWorkspaceIds.add(wsId);
+					// Check concurrent workspace quota for non-admin users (across all accessible namespaces in cluster mode)
+					const maxWorkspaces = config.auth.maxWorkspacesPerUser;
+					if (maxWorkspaces > 0 && !authCtx.isAdmin) {
+						let namespacesToCheck: string[];
+						if (config.k8s.mode === "cluster") {
+							namespacesToCheck = await getAccessibleNamespaces(
+								k8sContext.coreApi,
+								config.k8s.mode,
+								config.k8s.namespace,
+							);
+							if (!namespacesToCheck.includes(ns)) {
+								namespacesToCheck = [ns, ...namespacesToCheck];
+							}
+						} else {
+							namespacesToCheck = [ns];
+						}
+
+						const activeWorkspaceIds = new Set<string>();
+						for (const checkNs of namespacesToCheck) {
+							try {
+								const userPods = await k8sContext.coreApi.listNamespacedPod({
+									namespace: checkNs,
+									labelSelector: `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.USER_SUB}=${userSub}`,
+								});
+								for (const pod of userPods.items || []) {
+									const phase = pod.status?.phase;
+									if (phase !== "Succeeded" && phase !== "Failed") {
+										const wsId =
+											pod.metadata?.labels?.[ANNOTATION_KEYS.WORKSPACE_ID];
+										if (wsId) {
+											activeWorkspaceIds.add(`${checkNs}/${wsId}`);
+										}
+									}
+								}
+							} catch (err) {
+								if (checkNs === ns) {
+									throw err;
+								}
+							}
+						}
+						if (activeWorkspaceIds.size >= maxWorkspaces) {
+							throw new Error(
+								`Forbidden: User "${userSub}" has reached the maximum allowed concurrent workspace limit (${maxWorkspaces}).`,
+							);
 						}
 					}
-				}
-				if (activeWorkspaceIds.size >= maxWorkspaces) {
-					throw new Error(
-						`Forbidden: User "${userSub}" has reached the maximum allowed concurrent workspace limit (${maxWorkspaces}).`,
+
+					let resolvedSpec: PodCreateArgs;
+					let resolvedAnnotations: Record<string, string> = {};
+					let resolvedLabels: Record<string, string> = {};
+
+					if (templateRef) {
+						if (config.auth.enabled && !authCtx.isAdmin) {
+							assertSafeNonAdminTemplateAnnotations(annotations, {
+								allowWorkspaceName: true,
+							});
+							assertSafeNonAdminTemplateAnnotations(
+								(
+									topLevelOverrides as
+										| { annotations?: Record<string, unknown> }
+										| undefined
+								)?.annotations,
+								{ allowWorkspaceName: true },
+							);
+						}
+						const resolved = await resolveTemplateSpec(
+							k8sContext,
+							templateRef,
+							userSub,
+							id,
+						);
+						resolvedSpec = resolved.spec as PodCreateArgs;
+						assertNoReservedPodLabels(resolvedSpec.labels);
+						resolvedAnnotations = {
+							...resolved.annotations,
+							[ANNOTATION_KEYS.TEMPLATE_REF]: templateRef,
+							[ANNOTATION_KEYS.TEMPLATE_VERSION]: resolved.version,
+						};
+						resolvedLabels = sanitizeTemplatePodLabels(resolved.labels);
+					} else if (spec) {
+						if (config.auth.enabled && !authCtx.isAdmin) {
+							assertSafeNonAdminTemplateAnnotations(annotations, {
+								allowWorkspaceName: true,
+							});
+							assertSafeNonAdminTemplateAnnotations(
+								(spec as { annotations?: Record<string, unknown> } | undefined)
+									?.annotations,
+								{ allowWorkspaceName: true },
+							);
+							assertSafeNonAdminTemplateAnnotations(
+								(
+									topLevelOverrides as
+										| { annotations?: Record<string, unknown> }
+										| undefined
+								)?.annotations,
+								{ allowWorkspaceName: true },
+							);
+						}
+						const raw = JSON.stringify(spec);
+						// biome-ignore lint/suspicious/noTemplateCurlyInString: template variable placeholder
+						const VAR_USER = "${{user}}";
+						// biome-ignore lint/suspicious/noTemplateCurlyInString: template variable placeholder
+						const VAR_WORKSPACE_ID = "${{workspace_id}}";
+						// biome-ignore lint/suspicious/noTemplateCurlyInString: template variable placeholder
+						const VAR_WORKSPACE = "${{workspace}}";
+						const interpolated = raw
+							.replaceAll(VAR_USER, userSub)
+							.replaceAll(VAR_WORKSPACE_ID, id)
+							.replaceAll(VAR_WORKSPACE, id);
+						resolvedSpec = PodSpecSchema.parse(
+							parseSpecString(interpolated),
+						) as PodCreateArgs;
+						assertNoReservedPodLabels(resolvedSpec.labels);
+						if (config.auth.enabled && !authCtx.isAdmin) {
+							assertSafeNonAdminTemplateAnnotations(resolvedSpec.annotations, {
+								allowWorkspaceName: true,
+							});
+						}
+
+						if (annotations) {
+							for (const [k, v] of Object.entries(
+								sanitizeStringRecord(annotations),
+							)) {
+								resolvedAnnotations[k] = v
+									.replaceAll(VAR_USER, userSub)
+									.replaceAll(VAR_WORKSPACE_ID, id)
+									.replaceAll(VAR_WORKSPACE, id);
+							}
+						}
+						if (config.auth.enabled && !authCtx.isAdmin) {
+							assertSafeNonAdminTemplateAnnotations(resolvedAnnotations, {
+								allowWorkspaceName: true,
+							});
+						}
+						if (labels) {
+							for (const [k, v] of Object.entries(
+								sanitizeStringRecord(labels),
+							)) {
+								resolvedLabels[k] = v
+									.replaceAll(VAR_USER, userSub)
+									.replaceAll(VAR_WORKSPACE_ID, id)
+									.replaceAll(VAR_WORKSPACE, id);
+							}
+						}
+					} else {
+						throw new Error("Either templateRef or spec must be provided");
+					}
+
+					// Verify template role/scope authorization
+					verifyTemplateAccessOrThrow(
+						resolvedAnnotations,
+						activeJwtPayload,
+						authCtx.isAdmin,
+						templateRef || "inline",
 					);
-				}
-			}
 
-			let resolvedSpec: any;
-			let resolvedAnnotations: Record<string, string> = {};
-			let resolvedLabels: Record<string, string> = {};
-			let _templateVersion = "1.0.0";
+					const mergedSpec = topLevelOverrides
+						? (mergeTopLevel(resolvedSpec, topLevelOverrides) as PodCreateArgs)
+						: resolvedSpec;
 
-			if (displayName) {
-				resolvedAnnotations[ANNOTATION_KEYS.WORKSPACE_NAME] = displayName;
-			}
-
-			if (templateRef) {
-				const resolved = await resolveTemplateSpec(
-					k8sContext,
-					templateRef,
-					userSub,
-					id,
-				);
-				resolvedSpec = resolved.spec;
-				resolvedAnnotations = {
-					...resolved.annotations,
-					[ANNOTATION_KEYS.TEMPLATE_REF]: templateRef,
-					[ANNOTATION_KEYS.TEMPLATE_VERSION]: resolved.version,
-				};
-				resolvedLabels = resolved.labels;
-				_templateVersion = resolved.version;
-			} else if (spec) {
-				const raw = JSON.stringify(spec);
-				// biome-ignore lint/suspicious/noTemplateCurlyInString: template variable placeholder
-				const VAR_USER = "${{user}}";
-				// biome-ignore lint/suspicious/noTemplateCurlyInString: template variable placeholder
-				const VAR_WORKSPACE_ID = "${{workspace_id}}";
-				// biome-ignore lint/suspicious/noTemplateCurlyInString: template variable placeholder
-				const VAR_WORKSPACE = "${{workspace}}";
-				const interpolated = raw
-					.replaceAll(VAR_USER, userSub)
-					.replaceAll(VAR_WORKSPACE_ID, id)
-					.replaceAll(VAR_WORKSPACE, id);
-				resolvedSpec = PodSpecSchema.parse(parseSpecString(interpolated));
-
-				if (annotations) {
-					for (const [k, v] of Object.entries(annotations)) {
-						if (k === "__proto__" || k === "constructor") continue;
-						resolvedAnnotations[k] = v
-							.replaceAll(VAR_USER, userSub)
-							.replaceAll(VAR_WORKSPACE_ID, id)
-							.replaceAll(VAR_WORKSPACE, id);
+					if (
+						containerOverrides &&
+						containerOverrides.length > 0 &&
+						mergedSpec.containers
+					) {
+						mergedSpec.containers = mergeContainersByName(
+							mergedSpec.containers,
+							containerOverrides,
+						) as PodCreateArgs["containers"];
 					}
-				}
-				if (labels) {
-					for (const [k, v] of Object.entries(labels)) {
-						if (k === "__proto__" || k === "constructor") continue;
-						resolvedLabels[k] = v
-							.replaceAll(VAR_USER, userSub)
-							.replaceAll(VAR_WORKSPACE_ID, id)
-							.replaceAll(VAR_WORKSPACE, id);
+
+					if (config.auth.enabled && !authCtx.isAdmin) {
+						assertSafeNonAdminPodSpec(mergedSpec);
 					}
-				}
-			} else {
-				throw new Error("Either templateRef or spec must be provided");
-			}
 
-			// Verify template role/scope authorization
-			verifyTemplateAccessOrThrow(
-				resolvedAnnotations,
-				activeJwtPayload,
-				authCtx.isAdmin,
-				templateRef || "inline",
-			);
+					const mergedAnnotations: Record<string, string> = {
+						...resolvedAnnotations,
+						...sanitizeStringRecord(mergedSpec.annotations),
+						...sanitizeStringRecord(annotations),
+					};
+					if (displayName) {
+						mergedAnnotations[ANNOTATION_KEYS.WORKSPACE_NAME] = displayName;
+					}
+					const roleArn =
+						mergedAnnotations[ANNOTATION_KEYS.IAM_ROLE_ARN]?.trim();
 
-			const mergedSpec = topLevelOverrides
-				? { ...resolvedSpec, ...topLevelOverrides }
-				: resolvedSpec;
+					let serviceAccountName = mergedSpec.serviceAccountName;
+					if (!serviceAccountName && roleArn) {
+						serviceAccountName = await provisionServiceAccount(
+							k8sContext.coreApi,
+							ns,
+							id,
+							roleArn,
+							userSub,
+						);
+						mergedSpec.serviceAccountName = serviceAccountName;
+					}
 
-			if (
-				containerOverrides &&
-				containerOverrides.length > 0 &&
-				mergedSpec.containers
-			) {
-				mergedSpec.containers = mergeContainersByName(
-					mergedSpec.containers,
-					containerOverrides,
-				);
-			}
+					const podName = toDns1123Label(`ws-${userSub}-${id}`);
+					const mergedLabels = {
+						...resolvedLabels,
+						...sanitizeStringRecord(mergedSpec.labels),
+						...sanitizeStringRecord(labels),
+						[ANNOTATION_KEYS.TYPE]: "workspace",
+						[ANNOTATION_KEYS.WORKSPACE_ID]: id,
+						[ANNOTATION_KEYS.MANAGED_BY]: "nogoo9-spawner",
+						[ANNOTATION_KEYS.USER_SUB]: userSub,
+					};
 
-			const mergedAnnotations = {
-				...resolvedAnnotations,
-				...(annotations || {}),
-			};
-			const roleArn = mergedAnnotations[ANNOTATION_KEYS.IAM_ROLE_ARN]?.trim();
+					const finalPodArgs = applySpawnerAnnotations(
+						mergedSpec,
+						mergedAnnotations,
+						context,
+					);
+					finalPodArgs.labels = {
+						...(finalPodArgs.labels || {}),
+						...mergedLabels,
+					};
+					finalPodArgs.annotations = {
+						...mergedAnnotations,
+						...(finalPodArgs.annotations || {}),
+						[ANNOTATION_KEYS.USER_SUB]: userSub,
+					};
 
-			let serviceAccountName = mergedSpec.serviceAccountName;
-			if (!serviceAccountName && roleArn) {
-				serviceAccountName = await provisionServiceAccount(
-					k8sContext.coreApi,
-					ns,
-					id,
-					roleArn,
-					userSub,
-				);
-				mergedSpec.serviceAccountName = serviceAccountName;
-			}
-
-			const podName = toDns1123Label(`ws-${userSub}-${id}`);
-			const mergedLabels = {
-				...resolvedLabels,
-				...(labels || {}),
-				[ANNOTATION_KEYS.TYPE]: "workspace",
-				[ANNOTATION_KEYS.WORKSPACE_ID]: id,
-				[ANNOTATION_KEYS.MANAGED_BY]: "nogoo9-spawner",
-				[ANNOTATION_KEYS.USER_SUB]: userSub,
-			};
-
-			const finalPodArgs = applySpawnerAnnotations(
-				mergedSpec,
-				mergedAnnotations,
-				context,
-			);
-			finalPodArgs.labels = {
-				...(finalPodArgs.labels || {}),
-				...mergedLabels,
-			};
-			finalPodArgs.annotations = {
-				...mergedAnnotations,
-				...(finalPodArgs.annotations || {}),
-				[ANNOTATION_KEYS.USER_SUB]: userSub,
-			};
-
-			const createdPod = await createPodFromArgs(
-				k8sContext.coreApi,
-				ns,
-				podName,
-				finalPodArgs,
+					return createPodFromArgs(
+						k8sContext.coreApi,
+						ns,
+						podName,
+						finalPodArgs,
+					);
+				},
 			);
 
 			logger.info(
@@ -407,7 +536,11 @@ export function stopWorkspaceHandler(k8sContext: K8sContext) {
 		namespace?: string;
 		jwtPayload?: Record<string, unknown>;
 	}) => {
-		const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+		const ns = resolveNamespace(
+			namespace,
+			config.k8s.mode,
+			config.k8s.namespace,
+		);
 		const activeJwtPayload = resolveActiveJwt(jwtPayload);
 		logger.info(
 			"Tool stop_workspace called for workspace ID {id} in namespace {namespace}",
@@ -442,10 +575,16 @@ export function stopWorkspaceHandler(k8sContext: K8sContext) {
 						"Deleting workspace pod {podName} for workspace ID {id} in namespace {namespace}",
 						{ podName, id, namespace: ns },
 					);
-					await k8sContext.coreApi.deleteNamespacedPod({
-						name: podName,
-						namespace: ns,
-					});
+					try {
+						await k8sContext.coreApi.deleteNamespacedPod({
+							name: podName,
+							namespace: ns,
+						});
+					} catch (delErr) {
+						if (!isNotFound(delErr)) {
+							throw delErr;
+						}
+					}
 				}
 			}
 
@@ -493,7 +632,11 @@ export function getWorkspaceHandler(k8sContext: K8sContext) {
 		namespace?: string;
 		jwtPayload?: Record<string, unknown>;
 	}) => {
-		const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+		const ns = resolveNamespace(
+			namespace,
+			config.k8s.mode,
+			config.k8s.namespace,
+		);
 		const activeJwtPayload = resolveActiveJwt(jwtPayload);
 		logger.info(
 			"Tool get_workspace called for workspace ID {id} in namespace {namespace}",
@@ -563,7 +706,11 @@ export function getWorkspaceEventsHandler(k8sContext: K8sContext) {
 		namespace?: string;
 		jwtPayload?: Record<string, unknown>;
 	}) => {
-		const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+		const ns = resolveNamespace(
+			namespace,
+			config.k8s.mode,
+			config.k8s.namespace,
+		);
 		const activeJwtPayload = resolveActiveJwt(jwtPayload);
 		logger.info(
 			"Tool get_workspace_events called for workspace ID {id} in namespace {namespace}",
@@ -603,17 +750,25 @@ export function getWorkspaceEventsHandler(k8sContext: K8sContext) {
 			});
 
 			const events = (eventsRes.items || [])
-				.filter(
-					(e) =>
-						!e.involvedObject?.name || podNames.includes(e.involvedObject.name),
+				.filter((e) =>
+					Boolean(
+						e.involvedObject?.name && podNames.includes(e.involvedObject.name),
+					),
 				)
 				.map((e) => ({
 					type: e.type || "Normal",
 					reason: e.reason || "",
 					message: e.message || "",
-					timestamp: e.lastTimestamp || e.eventTime || e.firstTimestamp,
+					timestamp: toIsoString(
+						e.lastTimestamp || e.eventTime || e.firstTimestamp,
+					),
 					podName: e.involvedObject?.name,
-				}));
+				}))
+				.sort((a, b) => {
+					const tA = a.timestamp ? new Date(a.timestamp).getTime() : 0;
+					const tB = b.timestamp ? new Date(b.timestamp).getTime() : 0;
+					return tB - tA;
+				});
 
 			return {
 				content: [
@@ -648,7 +803,11 @@ export function upgradeWorkspaceHandler(k8sContext: K8sContext) {
 		namespace?: string;
 		jwtPayload?: Record<string, unknown>;
 	}) => {
-		const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+		const ns = resolveNamespace(
+			namespace,
+			config.k8s.mode,
+			config.k8s.namespace,
+		);
 		const activeJwtPayload = resolveActiveJwt(jwtPayload);
 		logger.info(
 			"Tool upgrade_workspace called for workspace ID {id} in namespace {namespace}",
@@ -669,6 +828,7 @@ export function upgradeWorkspaceHandler(k8sContext: K8sContext) {
 				ns,
 				authCtx.userSub,
 				authCtx.isAdmin,
+				activeJwtPayload,
 			);
 			return {
 				content: [
@@ -705,7 +865,11 @@ export function upgradeAllWorkspacesHandler(k8sContext: K8sContext) {
 		namespace?: string;
 		jwtPayload?: Record<string, unknown>;
 	}) => {
-		const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+		const ns = resolveNamespace(
+			namespace,
+			config.k8s.mode,
+			config.k8s.namespace,
+		);
 		const activeJwtPayload = resolveActiveJwt(jwtPayload);
 		logger.info("Tool upgrade_all_workspaces called in namespace {namespace}", {
 			namespace: ns,
@@ -726,9 +890,27 @@ export function upgradeAllWorkspacesHandler(k8sContext: K8sContext) {
 				namespace: ns,
 				labelSelector,
 			});
+
+			// Group pods by workspace ID first so multi-pod workspaces trigger once cleanly
+			const podsByWorkspace = new Map<string, any[]>();
+			for (const pod of res.items ?? []) {
+				const wsId = pod.metadata?.labels?.[ANNOTATION_KEYS.WORKSPACE_ID];
+				if (wsId) {
+					if (!podsByWorkspace.has(wsId)) {
+						podsByWorkspace.set(wsId, []);
+					}
+					podsByWorkspace.get(wsId)!.push(pod);
+				}
+			}
+
 			const outdated: Array<{ id: string }> = [];
-			for (const pod of res.items) {
-				const ann = pod.metadata?.annotations ?? {};
+			for (const [wsId, pods] of podsByWorkspace.entries()) {
+				const { activePod } = await reconcileUpgradeTransition(
+					k8sContext,
+					ns,
+					pods,
+				);
+				const ann = activePod?.metadata?.annotations ?? {};
 				const templateRef = ann[ANNOTATION_KEYS.TEMPLATE_REF];
 				if (!templateRef) continue;
 				const templateVersion =
@@ -737,9 +919,11 @@ export function upgradeAllWorkspacesHandler(k8sContext: K8sContext) {
 					k8sContext,
 					templateRef,
 				);
-				if (templateVersion !== latestTemplateVersion) {
-					const id = pod.metadata?.labels?.[ANNOTATION_KEYS.WORKSPACE_ID];
-					if (id) outdated.push({ id });
+				if (
+					latestTemplateVersion &&
+					templateVersion !== latestTemplateVersion
+				) {
+					outdated.push({ id: wsId });
 				}
 			}
 
@@ -759,6 +943,7 @@ export function upgradeAllWorkspacesHandler(k8sContext: K8sContext) {
 						ns,
 						authCtx.userSub,
 						authCtx.isAdmin,
+						activeJwtPayload,
 					);
 					upgradedList.push(ws.id);
 					upgradedPodsList.push({ id: ws.id, podName: result.podName });
@@ -805,7 +990,11 @@ export function runAgentInWorkspaceHandler(k8sContext: K8sContext) {
 		namespace?: string;
 		jwtPayload?: Record<string, unknown>;
 	}) => {
-		const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+		const ns = resolveNamespace(
+			namespace,
+			config.k8s.mode,
+			config.k8s.namespace,
+		);
 		const activeJwtPayload = resolveActiveJwt(jwtPayload);
 		logger.info(
 			"Tool run_agent_in_workspace called for workspace ID {id} in namespace {namespace}",

@@ -40,7 +40,9 @@ interface TestContext {
 }
 
 const WRITE_WS_ID = "writeuser-e2e-ws";
+const WRITE_INLINE_WS_ID = "writeuser-inline-e2e-ws";
 const ADMIN_WS_ID = "admin-e2e-ws";
+const E2E_TEMPLATE_NAME = "e2e-token-api-echo";
 
 function buildEchoSpec() {
 	return {
@@ -203,15 +205,47 @@ async function provisionAndIsolateWorkspaces(
 		"\n[4/8] Provisioning workspaces via spawn_workspace & testing isolation + forged jwtPayload...",
 	);
 
-	const writeSpawn = await makeMcpCall(ctx.writeToken, "tools/call", {
-		name: "spawn_workspace",
+	// Non-admin writeuser inline spawn_workspace MUST reject nogoo9/workspace-auth-mode and nogoo9/iam-role-arn
+	for (const blockedAnn of [
+		{ "nogoo9/workspace-auth-mode": "no-auth" },
+		{ "nogoo9/iam-role-arn": "arn:aws:iam::123456789012:role/evil" },
+	]) {
+		const blockedInline = await makeMcpCall(ctx.writeToken, "tools/call", {
+			name: "spawn_workspace",
+			arguments: {
+				id: "blocked-inline-ws",
+				annotations: blockedAnn,
+				spec: buildEchoSpec(),
+			},
+		});
+		assert(
+			blockedInline.data?.result?.isError === true,
+			`Expected non-admin inline spawn_workspace with ${JSON.stringify(blockedAnn)} to be rejected: ${JSON.stringify(blockedInline)}`,
+		);
+	}
+
+	// Admin creates temporary ConfigMap template with token-api + workspace-port=3000
+	const createTmpl = await makeMcpCall(ctx.adminToken, "tools/call", {
+		name: "create_template",
 		arguments: {
-			id: WRITE_WS_ID,
+			name: E2E_TEMPLATE_NAME,
 			annotations: {
 				"nogoo9/workspace-port": "3000",
 				"nogoo9/workspace-auth-mode": "inject-headers,token-api",
 			},
 			spec: buildEchoSpec(),
+		},
+	});
+	assert(
+		createTmpl.status === 200 && !createTmpl.data?.result?.isError,
+		`Failed to create admin template ${E2E_TEMPLATE_NAME}: ${JSON.stringify(createTmpl)}`,
+	);
+
+	const writeSpawn = await makeMcpCall(ctx.writeToken, "tools/call", {
+		name: "spawn_workspace",
+		arguments: {
+			id: WRITE_WS_ID,
+			templateRef: E2E_TEMPLATE_NAME,
 		},
 	});
 	assert(
@@ -221,6 +255,41 @@ async function provisionAndIsolateWorkspaces(
 	const writePodName: string =
 		writeSpawn.data.result.structuredContent?.podName ||
 		`ws-writeuser-${WRITE_WS_ID}`;
+
+	// Verify non-admin inline spawn_workspace with benign nogoo9/workspace-port & nogoo9/workspace-name succeeds
+	const writeInlineSpawn = await makeMcpCall(ctx.writeToken, "tools/call", {
+		name: "spawn_workspace",
+		arguments: {
+			id: WRITE_INLINE_WS_ID,
+			annotations: {
+				"nogoo9/workspace-port": "3000",
+				"nogoo9/workspace-name": "Writeuser Inline",
+			},
+			spec: buildEchoSpec(),
+		},
+	});
+	assert(
+		writeInlineSpawn.status === 200 && !writeInlineSpawn.data?.result?.isError,
+		`Failed non-admin inline spawn_workspace with nogoo9/workspace-port: ${JSON.stringify(writeInlineSpawn)}`,
+	);
+	const writeInlinePodName: string =
+		writeInlineSpawn.data.result.structuredContent?.podName ||
+		`ws-writeuser-${WRITE_INLINE_WS_ID}`;
+	const writeInlinePod = runKubectlJson([
+		"get",
+		"pod",
+		writeInlinePodName,
+		"-n",
+		NS,
+	]);
+	assert(
+		writeInlinePod.metadata?.annotations?.["nogoo9/workspace-port"] === "3000",
+		`Expected nogoo9/workspace-port=3000 on ${writeInlinePodName}, got ${writeInlinePod.metadata?.annotations?.["nogoo9/workspace-port"]}`,
+	);
+	await makeMcpCall(ctx.writeToken, "tools/call", {
+		name: "stop_workspace",
+		arguments: { id: WRITE_INLINE_WS_ID },
+	});
 
 	const adminSpawn = await makeMcpCall(ctx.adminToken, "tools/call", {
 		name: "spawn_workspace",
@@ -313,6 +382,10 @@ async function runProxySessionRefreshAndLogoutTests(ctx: TestContext) {
 	const sessCookieLine = setCookies.find((c) => c.startsWith("nocr_sess="));
 	const tokenCookieLine = setCookies.find((c) => c.startsWith("nocr_token="));
 	assert(sessCookieLine, `Missing nocr_sess in Set-Cookie: ${setCookies}`);
+	assert(
+		sessCookieLine.includes("Path=/nocr/"),
+		`Expected prefixed cookie Path=/nocr/ on nocr_sess, got: ${sessCookieLine}`,
+	);
 	assert(tokenCookieLine, `Missing nocr_token in Set-Cookie: ${setCookies}`);
 	assert(
 		tokenCookieLine.includes(`Path=/nocr/route/${WRITE_WS_ID}/`),
@@ -332,12 +405,21 @@ async function runProxySessionRefreshAndLogoutTests(ctx: TestContext) {
 		echoed.headers["x-user-sub"] === "writeuser",
 		`Expected x-user-sub=writeuser, got ${echoed.headers["x-user-sub"]}`,
 	);
+	const actualRoles = new Set(
+		(echoed.headers["x-user-roles"] || "")
+			.split(",")
+			.map((r) => r.trim())
+			.filter(Boolean),
+	);
+	const expectedRoles = ["mcp-writer", "offline_access", "mcp-reader"];
+	const rolesMatch =
+		actualRoles.size === expectedRoles.length &&
+		expectedRoles.every((r) => actualRoles.has(r));
 	assert(
 		!echoed.headers["x-forwarded-email"] &&
 			echoed.headers["x-workspace-jwt"] === ctx.writeToken &&
 			echoed.headers["x-workspace-jwt"] !== "forged-jwt" &&
-			echoed.headers["x-user-roles"] ===
-				"mcp-writer,offline_access,mcp-reader" &&
+			rolesMatch &&
 			echoed.headers["x-forwarded-user"] === "writeuser",
 		`Forged headers were not properly scrubbed/re-injected: ${JSON.stringify(echoed.headers)}`,
 	);
@@ -416,6 +498,10 @@ async function runProxySessionRefreshAndLogoutTests(ctx: TestContext) {
 		refreshCookieLine,
 		"Expected nocr_refresh cookie from /auth/set-refresh",
 	);
+	assert(
+		refreshCookieLine.includes("Path=/nocr/"),
+		`Expected prefixed cookie Path=/nocr/ on nocr_refresh, got: ${refreshCookieLine}`,
+	);
 	const refreshPair = refreshCookieLine.split(";")[0]!;
 
 	const refreshApiRes = await fetch(`${proxyUrl}_auth/refresh`, {
@@ -449,9 +535,12 @@ async function runProxySessionRefreshAndLogoutTests(ctx: TestContext) {
 	const clearedCookies = parseSetCookies(postLogout.headers);
 	assert(
 		clearedCookies.some(
-			(c) => c.startsWith("nocr_sess=;") && c.includes("Max-Age=0"),
+			(c) =>
+				c.startsWith("nocr_sess=;") &&
+				c.includes("Max-Age=0") &&
+				c.includes("Path=/nocr/"),
 		),
-		`Expected POST /logout to clear nocr_sess: ${clearedCookies}`,
+		`Expected POST /logout to clear nocr_sess at Path=/nocr/: ${clearedCookies}`,
 	);
 	console.log(
 		"    ✅ Cookie TTL clamping, header/cookie scrubbing, /_auth/refresh, & POST-only /logout verified.",
@@ -585,7 +674,7 @@ async function runJwtUserFieldAndAuthModeMatrix() {
 		},
 	);
 
-	// F. HS256 JWT mode
+	// F. HS256 JWT mode + custom AUTH_SCOPE_JSONPATH verification
 	const hsSecret = "k3d-e2e-hs256-test-secret-minimum-32bytes!";
 	await withDeploymentEnv(
 		{
@@ -595,9 +684,28 @@ async function runJwtUserFieldAndAuthModeMatrix() {
 			JWT_SECRET: hsSecret,
 			AUTH_SUB_JSONPATH: "$.sub",
 			AUTH_ROLES_JSONPATH: "$.roles",
+			AUTH_SCOPE_JSONPATH: "$.custom.scopes",
 		},
 		async () => {
 			const validHs = signHs256Jwt(
+				{
+					sub: "hs-e2e-user",
+					aud: "http://localhost:8080",
+					roles: ["mcp-reader"],
+					custom: { scopes: "mcp:read" },
+					exp: Math.floor(Date.now() / 1000) + 300,
+				},
+				hsSecret,
+			);
+			const okRes = await fetch(`${BASE_URL}/permissions`, {
+				headers: { Authorization: `Bearer ${validHs}` },
+			});
+			assert(
+				okRes.status === 200,
+				`Expected HS256 + custom AUTH_SCOPE_JSONPATH 200, got ${okRes.status}`,
+			);
+
+			const wrongScopeClaimHs = signHs256Jwt(
 				{
 					sub: "hs-e2e-user",
 					aud: "http://localhost:8080",
@@ -607,10 +715,13 @@ async function runJwtUserFieldAndAuthModeMatrix() {
 				},
 				hsSecret,
 			);
-			const okRes = await fetch(`${BASE_URL}/permissions`, {
-				headers: { Authorization: `Bearer ${validHs}` },
+			const missingScopeRes = await fetch(`${BASE_URL}/permissions`, {
+				headers: { Authorization: `Bearer ${wrongScopeClaimHs}` },
 			});
-			assert(okRes.status === 200, `Expected HS256 200, got ${okRes.status}`);
+			assert(
+				missingScopeRes.status === 403,
+				`Expected 403 when token lacks custom $.custom.scopes claim, got ${missingScopeRes.status}`,
+			);
 
 			const noneJwt = signHs256Jwt(
 				{
@@ -746,6 +857,7 @@ async function cleanupPods(ctx: TestContext) {
 	console.log("\nCleaning up E2E auth test workspaces...");
 	for (const id of [
 		WRITE_WS_ID,
+		WRITE_INLINE_WS_ID,
 		ADMIN_WS_ID,
 		"upper-e2e-ws",
 		"nested-e2e-ws",
@@ -771,6 +883,22 @@ async function cleanupPods(ctx: TestContext) {
 			]);
 		} catch {}
 	}
+	try {
+		await makeMcpCall(ctx.adminToken, "tools/call", {
+			name: "delete_template",
+			arguments: { name: E2E_TEMPLATE_NAME },
+		});
+	} catch {}
+	try {
+		runKubectl([
+			"delete",
+			"configmap",
+			E2E_TEMPLATE_NAME,
+			"-n",
+			NS,
+			"--ignore-not-found",
+		]);
+	} catch {}
 }
 
 async function main() {

@@ -2,9 +2,10 @@ import { Observable } from "@kubernetes/client-node";
 import { getLogger } from "@logtape/logtape";
 import { ANNOTATION_KEYS, config } from "~/config/index.js";
 import {
-	DEFAULT_NAMESPACE,
 	extractUserIdentity,
 	findLocalTemplate,
+	isAdminUser,
+	isNotFound,
 	type K8sContext,
 	PodSpecSchema,
 	parseSpecString,
@@ -16,35 +17,66 @@ import {
 
 const logger = getLogger(["nogoo9", "mcp-spawner"]);
 
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+const TERMINAL_IMAGE_WAITING_REASONS = new Set([
+	"ImagePullBackOff",
+	"ErrImagePull",
+	"InvalidImageName",
+	"CreateContainerConfigError",
+	"CreateContainerError",
+]);
+
+/**
+ * Parses a template reference and enforces `MODE=namespaced` cross-namespace boundaries.
+ */
+export function parseTemplateRefChecked(templateRef: string): {
+	ns: string;
+	name: string;
+} {
+	const mode = config.k8s.mode;
+	const defaultNs = config.k8s.namespace;
+	const parsed = parseTemplateRef(templateRef, defaultNs);
+	if (mode === "namespaced" && parsed.ns !== defaultNs) {
+		throw new Error(
+			`Forbidden: Cross-namespace template reference "${templateRef}" is not allowed in namespaced mode`,
+		);
+	}
+	return parsed;
+}
+
+/**
+ * Resolves the latest version of a template from its ConfigMap or local/built-in fallback.
+ * Returns `undefined` when the template cannot be resolved (404/403 or invalid ref) so
+ * callers do not falsely flag non-1.0.0 workspaces as outdated.
+ */
 export async function getTemplateLatestVersion(
 	k8sContext: K8sContext,
 	templateRef: string | undefined,
-): Promise<string> {
-	if (!templateRef) return "1.0.0";
+): Promise<string | undefined> {
+	if (!templateRef) return undefined;
 	try {
-		const { ns: tmplNs, name: tmplName } = parseTemplateRef(
-			templateRef,
-			DEFAULT_NAMESPACE,
-		);
+		const { ns: tmplNs, name: tmplName } = parseTemplateRefChecked(templateRef);
 		const cm = await readTemplateMap(
 			k8sContext.coreApi,
 			tmplNs,
 			tmplName,
 		).catch(() => null);
 
-		if (cm?.metadata?.annotations) {
-			const version = cm.metadata.annotations[ANNOTATION_KEYS.TEMPLATE_VERSION];
-			if (version) return version;
+		if (cm) {
+			return (
+				cm.metadata?.annotations?.[ANNOTATION_KEYS.TEMPLATE_VERSION] || "1.0.0"
+			);
 		}
 		// Fallback to local/built-in templates
 		const localTmpl = findLocalTemplate(tmplName);
-		if (localTmpl?.version) {
-			return localTmpl.version;
+		if (localTmpl) {
+			return localTmpl.version || "1.0.0";
 		}
-	} catch (_) {
-		// Ignore and return default
+	} catch {
+		// Unresolvable or cross-namespace ref
 	}
-	return "1.0.0";
+	return undefined;
 }
 
 export interface UserAuthContext {
@@ -68,7 +100,7 @@ export function verifyAuthAndGetContext(
 		if (jwtPayload) {
 			try {
 				userSub = extractUserIdentity(jwtPayload, config.auth.subJsonPath);
-			} catch (_) {
+			} catch {
 				// Ignore
 			}
 		}
@@ -82,26 +114,153 @@ export function verifyAuthAndGetContext(
 	verifyAccessOrThrow(jwtPayload, requiredPermission);
 
 	const sub = extractUserIdentity(jwtPayload, config.auth.subJsonPath);
-	let isAdmin = false;
-	if (
-		config.auth.adminUsers.length > 0 &&
-		config.auth.adminUsers.includes(sub)
-	) {
-		isAdmin = true;
-	} else {
-		try {
-			verifyAccessOrThrow(jwtPayload, "admin");
-			isAdmin = true;
-		} catch (_) {
-			// Ignore
-		}
-	}
+	const isAdmin = isAdminUser(jwtPayload);
 
 	return {
 		userSub: sub,
 		isAdmin,
 		subFilter: isAdmin ? "" : `,${ANNOTATION_KEYS.USER_SUB}=${sub}`,
 	};
+}
+
+/**
+ * Checks whether a pod is actively ready (Running with podIP and not terminating).
+ */
+export function isPodReady(pod: any): boolean {
+	return (
+		!pod?.metadata?.deletionTimestamp &&
+		pod?.status?.phase === "Running" &&
+		Boolean(pod?.status?.podIP)
+	);
+}
+
+/**
+ * Inspects a pod's status for terminal failure states (`Failed` phase or
+ * unrecoverable image/container waiting states like `ImagePullBackOff` / `ErrImagePull`).
+ */
+export function inspectPodFailure(pod: any): string | null {
+	const statuses = [
+		...(pod?.status?.initContainerStatuses ?? []),
+		...(pod?.status?.containerStatuses ?? []),
+	];
+	for (const cs of statuses) {
+		const waiting = cs?.state?.waiting;
+		if (waiting?.reason && TERMINAL_IMAGE_WAITING_REASONS.has(waiting.reason)) {
+			return `${waiting.reason}: ${waiting.message || "container failed to start"}`;
+		}
+	}
+
+	if (pod?.status?.phase === "Failed") {
+		for (const cs of statuses) {
+			const terminated = cs?.state?.terminated;
+			if (terminated?.reason) {
+				return `${terminated.reason}: ${terminated.message || "pod failed"}`;
+			}
+			const waiting = cs?.state?.waiting;
+			if (waiting?.reason) {
+				return `${waiting.reason}: ${waiting.message || "pod failed"}`;
+			}
+		}
+		const msg = pod?.status?.message || pod?.status?.reason;
+		return msg ? String(msg) : "Pod entered Failed phase";
+	}
+
+	return null;
+}
+
+/**
+ * Records `nogoo9/last-upgrade-error` on an existing pod via a non-mutating
+ * strategic merge patch. Silently ignores `404 Not Found` if already deleted.
+ */
+export async function recordUpgradeErrorOnPod(
+	k8sContext: K8sContext,
+	ns: string,
+	podName: string,
+	errorDetails: string,
+): Promise<void> {
+	if (!podName) return;
+	const options = {
+		middleware: [
+			{
+				pre: (context: any) => {
+					context.setHeaderParam(
+						"Content-Type",
+						"application/strategic-merge-patch+json",
+					);
+					return new Observable(Promise.resolve(context));
+				},
+				post: (context: any) => new Observable(Promise.resolve(context)),
+			},
+		],
+	};
+	try {
+		await k8sContext.coreApi.patchNamespacedPod(
+			{
+				name: podName,
+				namespace: ns,
+				body: {
+					metadata: {
+						annotations: {
+							"nogoo9/last-upgrade-error": `Upgrade failed at ${new Date().toISOString()}: ${errorDetails}`,
+						},
+					},
+				},
+			},
+			options,
+		);
+	} catch (patchErr) {
+		if (!isNotFound(patchErr)) {
+			logger.warn(
+				"Failed to annotate pod {podName} with upgrade error: {error}",
+				{
+					podName,
+					error: patchErr,
+				},
+			);
+		}
+	}
+}
+
+/**
+ * Deletes a pod by name, ignoring `404 Not Found` from concurrent cleanup.
+ */
+export async function deletePodIgnoringNotFound(
+	k8sContext: K8sContext,
+	ns: string,
+	podName: string | undefined,
+): Promise<void> {
+	if (!podName) return;
+	try {
+		await k8sContext.coreApi.deleteNamespacedPod({
+			name: podName,
+			namespace: ns,
+		});
+	} catch (err) {
+		if (!isNotFound(err)) {
+			logger.error("Failed to delete pod {podName} in {namespace}: {error}", {
+				podName,
+				namespace: ns,
+				error: err,
+			});
+		}
+	}
+}
+
+function getPodTimestampMs(pod: any): number {
+	const raw = pod?.metadata?.creationTimestamp;
+	if (!raw) return Number.MAX_SAFE_INTEGER;
+	const ms = new Date(raw).getTime();
+	return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+}
+
+function pickFallbackPod(candidates: any[]): any {
+	return (
+		candidates.find((p) => isPodReady(p)) ??
+		candidates.find(
+			(p) => !p?.metadata?.deletionTimestamp && p?.status?.phase !== "Failed",
+		) ??
+		candidates[0]
+	);
 }
 
 export async function reconcileUpgradeTransition(
@@ -113,122 +272,72 @@ export async function reconcileUpgradeTransition(
 		return { activePod: pods[0], isTransitioning: false };
 	}
 
-	// Sort by creation time descending (newest first)
-	const sortedPods = pods.sort((a, b) => {
-		const timeA = new Date(a.metadata?.creationTimestamp || 0).getTime();
-		const timeB = new Date(b.metadata?.creationTimestamp || 0).getTime();
-		return timeB - timeA;
+	// Sort a shallow copy by creation time descending (newest first);
+	// pods missing creationTimestamp (or tie-broken with -up-) sort newest.
+	const sortedPods = [...pods].sort((a, b) => {
+		const diff = getPodTimestampMs(b) - getPodTimestampMs(a);
+		if (diff !== 0) return diff;
+		const aUp = a?.metadata?.name?.includes("-up-") ? 1 : 0;
+		const bUp = b?.metadata?.name?.includes("-up-") ? 1 : 0;
+		return bUp - aUp;
 	});
 
 	const newPod = sortedPods[0];
-	const oldPod = sortedPods[1];
-	const newPodReady =
-		newPod.status?.phase === "Running" && newPod.status?.podIP;
+	const remainingPods = sortedPods.slice(1);
 
-	if (newPodReady) {
-		// Trigger deletion of old pod dynamically
+	if (isPodReady(newPod)) {
 		logger.info(
-			"Dynamic cleanup: new pod {newPod} is ready. Deleting old pod {oldPod}",
+			"Dynamic cleanup: new pod {newPod} is ready. Deleting {count} old pod(s)",
 			{
 				newPod: newPod.metadata?.name,
-				oldPod: oldPod.metadata?.name,
+				count: remainingPods.length,
 			},
 		);
-		k8sContext.coreApi
-			.deleteNamespacedPod({
-				name: oldPod.metadata?.name,
-				namespace: ns,
-			})
-			.catch((err) => {
-				logger.error("Dynamic cleanup: failed to delete old pod: {error}", {
-					error: err,
-				});
-			});
+		await Promise.all(
+			remainingPods.map((p) =>
+				deletePodIgnoringNotFound(k8sContext, ns, p.metadata?.name),
+			),
+		);
 		return { activePod: newPod, isTransitioning: false };
 	}
 
-	// New pod is not ready yet
-	const creationTime = new Date(
-		newPod.metadata?.creationTimestamp || 0,
-	).getTime();
-	const elapsed = Date.now() - creationTime;
-	if (elapsed > 600000) {
-		// 10 minutes
-		// Timeout: extract error details, annotate old pod, delete new pod
-		let lastErrorDetails = "Upgrade timed out waiting for pod readiness";
-		const containerStatuses = newPod.status?.containerStatuses;
-		if (containerStatuses && containerStatuses.length > 0) {
-			const state = containerStatuses[0].state;
-			if (state?.waiting) {
-				lastErrorDetails = `${state.waiting.reason}: ${state.waiting.message}`;
-			} else if (state?.terminated) {
-				lastErrorDetails = `${state.terminated.reason}: ${state.terminated.message}`;
-			}
-		}
+	const fallbackPod = pickFallbackPod(remainingPods);
+	const failureReason = inspectPodFailure(newPod);
+	const rawTs = newPod.metadata?.creationTimestamp;
+	const creationTime = rawTs ? new Date(rawTs).getTime() : Number.NaN;
+	const elapsed = Number.isFinite(creationTime) ? Date.now() - creationTime : 0;
+
+	if (failureReason || elapsed > 600_000) {
+		const errorDetails =
+			failureReason ?? "Upgrade timed out waiting for pod readiness";
 		logger.warn(
-			"Dynamic cleanup: upgrade timed out for pod {newPod}. Deleting it. Details: {details}",
+			"Dynamic cleanup: upgrade failed/timed out for pod {newPod}. Deleting it. Details: {details}",
 			{
 				newPod: newPod.metadata?.name,
-				details: lastErrorDetails,
+				details: errorDetails,
 			},
 		);
 
-		// Annotate old pod
-		try {
-			const currentAnn = oldPod.metadata?.annotations || {};
-			currentAnn["nogoo9/last-upgrade-error"] =
-				`Upgrade failed at ${new Date().toISOString()}: ${lastErrorDetails}`;
-
-			const options = {
-				middleware: [
-					{
-						pre: (context: any) => {
-							context.setHeaderParam(
-								"Content-Type",
-								"application/strategic-merge-patch+json",
-							);
-							return new Observable(Promise.resolve(context));
-						},
-						post: (context: any) => new Observable(Promise.resolve(context)),
-					},
-				],
-			};
-			await k8sContext.coreApi.patchNamespacedPod(
-				{
-					name: oldPod.metadata?.name,
-					namespace: ns,
-					body: {
-						metadata: {
-							annotations: currentAnn,
-						},
-					},
-				},
-				options,
+		if (fallbackPod?.metadata?.name) {
+			await recordUpgradeErrorOnPod(
+				k8sContext,
+				ns,
+				fallbackPod.metadata.name,
+				errorDetails,
 			);
-		} catch (patchErr) {
-			logger.warn("Dynamic cleanup: failed to annotate old pod: {error}", {
-				error: patchErr,
-			});
 		}
 
-		// Delete new pod
-		k8sContext.coreApi
-			.deleteNamespacedPod({
-				name: newPod.metadata?.name,
-				namespace: ns,
-			})
-			.catch((err) => {
-				logger.error(
-					"Dynamic cleanup: failed to delete failed new pod: {error}",
-					{ error: err },
-				);
-			});
+		const obsoletePods = sortedPods.filter((p) => p !== fallbackPod);
+		await Promise.all(
+			obsoletePods.map((p) =>
+				deletePodIgnoringNotFound(k8sContext, ns, p.metadata?.name),
+			),
+		);
 
-		return { activePod: oldPod, isTransitioning: false };
+		return { activePod: fallbackPod, isTransitioning: false };
 	}
 
-	// Not timed out yet: route/active is old pod, but status is "Upgrading"
-	return { activePod: oldPod, isTransitioning: true };
+	return { activePod: fallbackPod, isTransitioning: true };
 }
 
 export async function buildWorkspaceDetails(
@@ -317,10 +426,7 @@ export async function resolveTemplateSpec(
 	templateUser: string,
 	id: string,
 ): Promise<TemplateResolution> {
-	const { ns: tmplNs, name: tmplName } = parseTemplateRef(
-		templateRef,
-		DEFAULT_NAMESPACE,
-	);
+	const { ns: tmplNs, name: tmplName } = parseTemplateRefChecked(templateRef);
 	const cm = await readTemplateMap(k8sContext.coreApi, tmplNs, tmplName).catch(
 		() => null,
 	);
@@ -350,13 +456,13 @@ export async function resolveTemplateSpec(
 			cm.metadata?.annotations?.[ANNOTATION_KEYS.TEMPLATE_VERSION] || "1.0.0";
 		if (cm.metadata?.annotations) {
 			for (const [k, v] of Object.entries(cm.metadata.annotations)) {
-				if (k === "__proto__" || k === "constructor") continue;
+				if (UNSAFE_KEYS.has(k)) continue;
 				annotations[k] = replacePlaceholders(v as string);
 			}
 		}
 		if (cm.metadata?.labels) {
 			for (const [k, v] of Object.entries(cm.metadata.labels)) {
-				if (k === "__proto__" || k === "constructor") continue;
+				if (UNSAFE_KEYS.has(k)) continue;
 				labels[k] = replacePlaceholders(v as string);
 			}
 		}
@@ -371,12 +477,12 @@ export async function resolveTemplateSpec(
 			raw = JSON.stringify(localTmpl.spec);
 			version = localTmpl.version || "1.0.0";
 			for (const [k, v] of Object.entries(localTmpl.annotations)) {
-				if (k === "__proto__" || k === "constructor") continue;
+				if (UNSAFE_KEYS.has(k)) continue;
 				annotations[k] = replacePlaceholders(v as string);
 			}
 			if (localTmpl.labels) {
 				for (const [k, v] of Object.entries(localTmpl.labels)) {
-					if (k === "__proto__" || k === "constructor") continue;
+					if (UNSAFE_KEYS.has(k)) continue;
 					labels[k] = replacePlaceholders(v as string);
 				}
 			}
@@ -399,24 +505,4 @@ export async function resolveTemplateSpec(
 		annotations,
 		labels,
 	};
-}
-
-/**
- * Merges container overrides into base container list.
- */
-export function mergeContainerOverrides(
-	baseContainers: any[],
-	overrides: any[],
-): any[] {
-	if (!overrides || overrides.length === 0) return baseContainers;
-	const result = [...baseContainers];
-	for (const override of overrides) {
-		const match = result.find((c: any) => c.name === override.name);
-		if (match) {
-			Object.assign(match, override);
-		} else {
-			result.push(override);
-		}
-	}
-	return result;
 }

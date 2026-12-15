@@ -3,6 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { getLogger } from "@logtape/logtape";
 import type { FastifyRequest } from "fastify";
+import {
+	isFastifyResolvedRequest,
+	isTrustedProxyRequest,
+} from "~/auth/index.js";
 import { config } from "~/config/index.js";
 
 const logger = getLogger(["nogoo9", "server"]);
@@ -10,7 +14,10 @@ let warnedWildcardCorsCredentials = false;
 
 export function getBasePrefix(): string {
 	const raw = config.server.baseUrl;
-	return raw ? (raw.startsWith("/") ? "" : "/") + raw.replace(/\/$/, "") : "";
+	if (!raw) return "";
+	const stripped = raw.replace(/\/+$/, "");
+	if (!stripped) return "";
+	return (stripped.startsWith("/") ? "" : "/") + stripped;
 }
 
 function firstHeaderValue(raw: unknown): string | undefined {
@@ -23,21 +30,16 @@ function firstHeaderValue(raw: unknown): string | undefined {
 }
 
 export function getRequestHostAndProto(request: FastifyRequest | any) {
-	const trustProxy = Boolean(
-		(
-			request?.server as
-				| {
-						trustProxyConfig?: unknown;
-						initialConfig?: { trustProxy?: unknown };
-				  }
-				| undefined
-		)?.trustProxyConfig ??
-			(
-				request?.server as
-					| { initialConfig?: { trustProxy?: unknown } }
-					| undefined
-			)?.initialConfig?.trustProxy,
-	);
+	if (isFastifyResolvedRequest(request)) {
+		const host =
+			request.host || firstHeaderValue(request?.headers?.host) || "localhost";
+		let proto = request.protocol || "http";
+		if (proto === "ws") proto = "http";
+		if (proto === "wss") proto = "https";
+		return { host, proto };
+	}
+
+	const trustProxy = isTrustedProxyRequest(request);
 	const host = trustProxy
 		? firstHeaderValue(request?.headers?.["x-forwarded-host"]) ||
 			firstHeaderValue(request?.headers?.host) ||
@@ -146,21 +148,36 @@ export function themeDisplayName(id: string, cssContent?: string): string {
 	return name;
 }
 
+export const VALID_THEME_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+
 /** Scans a directory for .css theme files, adding unseen themes to the list. */
 export function scanThemeDir(
 	dir: string,
 	seenIds: Set<string>,
 	themes: Array<{ id: string; name: string }>,
 ) {
-	if (!fs.existsSync(dir)) return;
-	for (const file of fs.readdirSync(dir)) {
+	let entries: string[];
+	try {
+		if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return;
+		entries = fs.readdirSync(dir);
+	} catch {
+		return;
+	}
+	for (const file of entries) {
 		if (!file.endsWith(".css")) continue;
 		const id = file.slice(0, -4);
+		if (!VALID_THEME_ID_REGEX.test(id)) continue;
+		const fullPath = path.join(dir, file);
+		try {
+			if (!fs.statSync(fullPath).isFile()) continue;
+		} catch {
+			continue;
+		}
 		if (seenIds.has(id)) continue;
 		seenIds.add(id);
 		let cssContent: string | undefined;
 		try {
-			cssContent = fs.readFileSync(path.join(dir, file), "utf-8");
+			cssContent = fs.readFileSync(fullPath, "utf-8");
 		} catch (_) {}
 		themes.push({ id, name: themeDisplayName(id, cssContent) });
 	}
@@ -170,6 +187,7 @@ export function scanThemeDir(
 export function readThemeCssFile(dir: string, id: string): string | null {
 	if (
 		!id ||
+		!VALID_THEME_ID_REGEX.test(id) ||
 		id.includes("/") ||
 		id.includes("\\") ||
 		id.includes("..") ||
@@ -187,8 +205,14 @@ export function readThemeCssFile(dir: string, id: string): string | null {
 	) {
 		return null;
 	}
-	if (!fs.existsSync(filePath)) return null;
-	return fs.readFileSync(filePath, "utf-8");
+	try {
+		if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+			return null;
+		}
+		return fs.readFileSync(filePath, "utf-8");
+	} catch {
+		return null;
+	}
 }
 
 /**

@@ -1,6 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+	createFakeOidc,
+	type FakeOidc,
+	signHs256Jwt,
+} from "~/test-utils/index.js";
 import {
 	_resetJwksCacheForTesting,
+	base64urlDecode,
+	checkResourceAllowed,
 	extractAdminRole,
 	extractTokenFromCookie,
 	extractUserIdentity,
@@ -293,17 +303,18 @@ describe("verifyAccessOrThrow", () => {
 });
 
 describe("verifyToken with local JWKS file", () => {
+	let tempDir: string;
 	let tempJwksFile: string;
 
 	beforeEach(() => {
-		tempJwksFile = `./scratch-jwks-${Date.now()}.json`;
+		_resetJwksCacheForTesting();
+		tempDir = mkdtempSync(join(tmpdir(), "nocr-jwks-"));
+		tempJwksFile = join(tempDir, "jwks.json");
 	});
 
 	afterEach(() => {
-		try {
-			const { unlinkSync } = require("node:fs");
-			unlinkSync(tempJwksFile);
-		} catch (_) {}
+		rmSync(tempDir, { recursive: true, force: true });
+		_resetJwksCacheForTesting();
 		delete process.env.JWKS_URI;
 		delete process.env.JWT_AUDIENCE;
 	});
@@ -329,10 +340,8 @@ describe("verifyToken with local JWKS file", () => {
 		jwk.kid = "test-key-id";
 		jwk.alg = "RS256";
 
-		// 3. Write JWKS to local file
-		const jwks = { keys: [jwk] };
-		const { writeFileSync } = require("node:fs");
-		writeFileSync(tempJwksFile, JSON.stringify(jwks));
+		// 3. Write JWKS to local file in os.tmpdir()
+		writeFileSync(tempJwksFile, JSON.stringify({ keys: [jwk] }));
 
 		// 4. Create a signed JWT
 		const header = { alg: "RS256", kid: "test-key-id" };
@@ -364,7 +373,6 @@ describe("verifyToken with local JWKS file", () => {
 		expect(decoded.sub).toBe("user-123");
 
 		// Test using file:// prefix as well
-		const { resolve } = require("node:path");
 		process.env.JWKS_URI = `file://${resolve(tempJwksFile)}`;
 
 		const decoded2 = await verifyToken(token, "http://test-audience");
@@ -686,10 +694,60 @@ describe("admin scope and access hierarchy", () => {
 				verifyTemplateAccessOrThrow(ann, validPayload, false, "and-tmpl"),
 			).not.toThrow();
 		});
+
+		test("partial admin claims (admin role without admin scope, or admin scope without admin role) do NOT bypass template restrictions (ADR-027)", () => {
+			const ann = {
+				"nogoo9/allowed-roles": "lead-dev",
+				"nogoo9/allowed-scopes": "special:scope",
+			};
+
+			// Admin role ONLY (missing nogoo9:admin scope) -> Forbidden
+			expect(() =>
+				verifyTemplateAccessOrThrow(
+					ann,
+					{
+						sub: "partial-role-admin",
+						realm_access: { roles: ["admin"] },
+						scope: "nogoo9:write",
+					},
+					false,
+					"restricted-tmpl",
+				),
+			).toThrow("Forbidden: Missing required role for template");
+
+			// Admin scope ONLY (missing admin role) -> Forbidden
+			expect(() =>
+				verifyTemplateAccessOrThrow(
+					ann,
+					{
+						sub: "partial-scope-admin",
+						realm_access: { roles: ["lead-dev"] },
+						scope: "nogoo9:admin",
+					},
+					false,
+					"restricted-tmpl",
+				),
+			).toThrow("Forbidden: Missing required scope for template");
+
+			// Full admin (BOTH admin role AND nogoo9:admin scope) -> allowed
+			expect(() =>
+				verifyTemplateAccessOrThrow(
+					ann,
+					{
+						sub: "full-admin",
+						realm_access: { roles: ["admin"] },
+						scope: "nogoo9:admin",
+					},
+					false,
+					"restricted-tmpl",
+				),
+			).not.toThrow();
+		});
 	});
 });
 
 describe("Phase 1 security hardening (alg binding, claims, JWKS cooldown, introspection, InvalidUserIdentityError)", () => {
+	let oidc: FakeOidc | null = null;
 	const originalEnv = { ...process.env };
 
 	beforeEach(() => {
@@ -705,9 +763,16 @@ describe("Phase 1 security hardening (alg binding, claims, JWKS cooldown, intros
 		delete process.env.JWT_INTROSPECTION_ENDPOINT;
 		delete process.env.JWT_VERIFICATION_REQUIRED;
 		delete process.env.AUTH_ADMIN_USERS;
+		delete process.env.PROXY_SESSION_SECRET;
+		delete process.env.AUTH_REQUIRED_READ_SCOPE;
+		delete process.env.AUTH_REQUIRED_WRITE_SCOPE;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		if (oidc) {
+			await oidc.close();
+			oidc = null;
+		}
 		_resetJwksCacheForTesting();
 		for (const key of Object.keys(process.env)) {
 			if (!(key in originalEnv)) {
@@ -840,92 +905,266 @@ describe("Phase 1 security hardening (alg binding, claims, JWKS cooldown, intros
 		expect(verified.sub).toBe("alice");
 	});
 
-	test("RFC 7662 introspection requires active === true and ignores active !== true", async () => {
-		const origFetch = globalThis.fetch;
-		process.env.INTROSPECTION_ENDPOINT = "https://idp.example.com/introspect";
-		try {
-			globalThis.fetch = (async () =>
-				new Response(JSON.stringify({ sub: "alice" }), { status: 200 })) as any;
-			await expect(verifyToken("opaque-tok")).rejects.toThrow(
-				"Token is not active",
-			);
+	test("RFC 7662 introspection requires active === true and ignores active !== true via FakeOidc", async () => {
+		oidc = await createFakeOidc();
+		process.env.INTROSPECTION_ENDPOINT = oidc.introspectionUrl;
 
-			globalThis.fetch = (async () =>
-				new Response(JSON.stringify({ active: "true", sub: "alice" }), {
-					status: 200,
-				})) as any;
-			await expect(verifyToken("opaque-tok")).rejects.toThrow(
-				"Token is not active",
-			);
+		const { accessToken } = await oidc.issueSession(
+			{ sub: "alice" },
+			{ opaque: true },
+		);
 
-			globalThis.fetch = (async () =>
-				new Response(JSON.stringify({ active: true, sub: "alice" }), {
-					status: 200,
-				})) as any;
-			const ok = await verifyToken("opaque-tok");
-			expect(ok.sub).toBe("alice");
-		} finally {
-			globalThis.fetch = origFetch;
-		}
+		oidc.injectFault("introspect", {
+			status: 200,
+			body: { sub: "alice" },
+			times: 1,
+		});
+		await expect(verifyToken(accessToken)).rejects.toThrow(
+			"Token is not active",
+		);
+
+		oidc.injectFault("introspect", {
+			status: 200,
+			body: { active: "true", sub: "alice" },
+			times: 1,
+		});
+		await expect(verifyToken(accessToken)).rejects.toThrow(
+			"Token is not active",
+		);
+
+		const ok = await verifyToken(accessToken);
+		expect(ok.sub).toBe("alice");
+		expect(
+			oidc.requests.filter((r) => r.pathname === "/introspect"),
+		).toHaveLength(3);
 	});
 
-	test("JWKS rate-limits unknown kid refresh calls and checks kty/alg compatibility", async () => {
-		const origFetch = globalThis.fetch;
-		let fetchCount = 0;
-		const keyPair = await crypto.subtle.generateKey(
-			{
-				name: "RSASSA-PKCS1-v1_5",
-				modulusLength: 2048,
-				publicExponent: new Uint8Array([1, 0, 1]),
-				hash: { name: "SHA-256" },
-			},
-			true,
-			["sign", "verify"],
-		);
-		const jwk = (await crypto.subtle.exportKey(
-			"jwk",
-			keyPair.publicKey,
-		)) as any;
-		jwk.kid = "kid-1";
-		jwk.alg = "RS256";
+	test("JWKS rate-limits unknown kid refresh calls, handles transient 503 without lockout, coalesces concurrent fetches, and rejects enc/non-verify JWKs", async () => {
+		oidc = await createFakeOidc({ alg: "RS256" });
+		process.env.JWKS_URI = oidc.jwksUrl;
 
-		const now = Math.floor(Date.now() / 1000);
-		const signRs = async (kid: string | undefined) => {
-			const header = kid ? { alg: "RS256", kid } : { alg: "RS256" };
-			const h = Buffer.from(JSON.stringify(header)).toString("base64url");
-			const p = Buffer.from(
-				JSON.stringify({ sub: "alice", exp: now + 300 }),
-			).toString("base64url");
+		const validTok = await oidc.signJwt({ sub: "alice" });
+		expect((await verifyToken(validTok)).sub).toBe("alice");
+		expect(oidc.requests.filter((r) => r.pathname === "/jwks")).toHaveLength(1);
+
+		// First unknown kid triggers a force refresh; second immediately hits 10s cooldown
+		const unknown1 = await oidc.signJwt(
+			{ sub: "alice" },
+			{ headerExtra: { kid: "unknown-1" } },
+		);
+		await expect(verifyToken(unknown1)).rejects.toThrow(
+			"No key found in JWKS for kid: unknown-1",
+		);
+		expect(oidc.requests.filter((r) => r.pathname === "/jwks")).toHaveLength(2);
+
+		const unknown2 = await oidc.signJwt(
+			{ sub: "alice" },
+			{ headerExtra: { kid: "unknown-2" } },
+		);
+		await expect(verifyToken(unknown2)).rejects.toThrow(
+			"No key found in JWKS for kid: unknown-2",
+		);
+		expect(oidc.requests.filter((r) => r.pathname === "/jwks")).toHaveLength(2);
+
+		// Reset cache and test transient 503 on force-refresh does NOT trigger cooldown lockout
+		_resetJwksCacheForTesting();
+		oidc.clearRequests();
+		expect((await verifyToken(validTok)).sub).toBe("alice");
+		const rotated = await oidc.rotateKey({ keepPrevious: true });
+		const rotatedTok = await oidc.signJwt(
+			{ sub: "alice" },
+			{ kid: rotated.kid },
+		);
+
+		oidc.injectFault("jwks", { status: 503, body: "unavailable", times: 1 });
+		await expect(verifyToken(rotatedTok)).rejects.toThrow(
+			`No key found in JWKS for kid: ${rotated.kid}`,
+		);
+
+		// Immediately retry (should NOT be blocked by 10s cooldown since previous 503 failed!)
+		// Concurrent calls for rotated kid should coalesce into a single /jwks fetch
+		const [resA, resB] = await Promise.all([
+			verifyToken(rotatedTok),
+			verifyToken(rotatedTok),
+		]);
+		expect(resA.sub).toBe("alice");
+		expect(resB.sub).toBe("alice");
+		// 1 initial + 1 failed 503 + 1 coalesced retry = 3
+		expect(oidc.requests.filter((r) => r.pathname === "/jwks")).toHaveLength(3);
+
+		// Reject JWK with use: "enc" and key_ops: ["encrypt"]
+		_resetJwksCacheForTesting();
+		oidc.injectFault("jwks", {
+			status: 200,
+			body: {
+				keys: [{ ...rotated.publicJwk, use: "enc" }],
+			},
+			times: 1,
+		});
+		await expect(verifyToken(rotatedTok)).rejects.toThrow(
+			"Incompatible JWKS key for algorithm RS256",
+		);
+
+		_resetJwksCacheForTesting();
+		oidc.injectFault("jwks", {
+			status: 200,
+			body: {
+				keys: [{ ...rotated.publicJwk, use: "sig", key_ops: ["encrypt"] }],
+			},
+			times: 1,
+		});
+		await expect(verifyToken(rotatedTok)).rejects.toThrow(
+			"Incompatible JWKS key for algorithm RS256",
+		);
+	});
+
+	test("C8: checkResourceAllowed enforces path-boundary matching and rejects non-object payloads & non-string aud elements", async () => {
+		expect(
+			checkResourceAllowed({
+				requestedResource: "https://gw.example.com/nocr",
+				configuredResource: "https://gw.example.com/nocr",
+			}),
+		).toBe(true);
+		expect(
+			checkResourceAllowed({
+				requestedResource: "https://gw.example.com/nocr/mcp",
+				configuredResource: "https://gw.example.com/nocr",
+			}),
+		).toBe(true);
+		expect(
+			checkResourceAllowed({
+				requestedResource: "https://gw.example.com/nocr-evil",
+				configuredResource: "https://gw.example.com/nocr",
+			}),
+		).toBe(false);
+		expect(
+			checkResourceAllowed({
+				requestedResource: "https://gw.example.com/other-app",
+				configuredResource: "https://gw.example.com/nocr",
+			}),
+		).toBe(false);
+		expect(
+			checkResourceAllowed({
+				requestedResource: "https://gw.example.com@evil.com/nocr",
+				configuredResource: "https://gw.example.com/nocr",
+			}),
+		).toBe(false);
+		expect(
+			checkResourceAllowed({
+				requestedResource: "https://gw.example.com/mcp",
+				configuredResource: "https://gw.example.com/",
+			}),
+		).toBe(true);
+
+		process.env.JWT_SECRET = "super-secret-hmac-key";
+		process.env.JWT_AUDIENCE = "https://gw.example.com/nocr";
+		const future = Math.floor(Date.now() / 1000) + 300;
+		const h = Buffer.from(JSON.stringify({ alg: "HS256" })).toString(
+			"base64url",
+		);
+
+		// Non-object payload (null, array, primitive) -> clean Error, not TypeError
+		for (const badPayload of [null, [1, 2], "hello"]) {
+			const p = Buffer.from(JSON.stringify(badPayload)).toString("base64url");
+			const key = await crypto.subtle.importKey(
+				"raw",
+				new TextEncoder().encode(process.env.JWT_SECRET),
+				{ name: "HMAC", hash: { name: "SHA-256" } },
+				false,
+				["sign"],
+			);
 			const sig = await crypto.subtle.sign(
-				"RSASSA-PKCS1-v1_5",
-				keyPair.privateKey,
+				"HMAC",
+				key,
 				new TextEncoder().encode(`${h}.${p}`),
 			);
-			return `${h}.${p}.${Buffer.from(sig).toString("base64url")}`;
-		};
+			const tok = `${h}.${p}.${Buffer.from(sig).toString("base64url")}`;
+			await expect(verifyToken(tok)).rejects.toThrow("Invalid token payload");
+		}
 
-		process.env.JWKS_URI = "https://idp.example.com/jwks";
+		// Non-string aud elements -> clean Error ("Invalid token audience")
+		const badAudTok = signHs256Jwt(
+			{ sub: "alice", aud: [123, null], exp: future },
+			process.env.JWT_SECRET,
+		);
+		await expect(verifyToken(badAudTok)).rejects.toThrow(
+			"Invalid token audience",
+		);
+		const numAudTok = signHs256Jwt(
+			{ sub: "alice", aud: 42, exp: future },
+			process.env.JWT_SECRET,
+		);
+		await expect(verifyToken(numAudTok)).rejects.toThrow(
+			"Invalid token audience",
+		);
+	});
+
+	test("C8: hasRequiredScope uses configured read/write scopes, base64urlDecode handles UTF-8 without Buffer, and empty env vars fall back cleanly", async () => {
+		process.env.AUTH_REQUIRED_READ_SCOPE = "mcp:read";
+		process.env.AUTH_REQUIRED_WRITE_SCOPE = "mcp:write";
+		expect(hasRequiredScope({ scope: "mcp:write" }, "mcp:read")).toBe(true);
+		expect(hasRequiredScope({ scope: "mcp:read" }, "mcp:write")).toBe(false);
+
+		// UTF-8 multi-byte base64urlDecode without Buffer
+		const origBuffer = globalThis.Buffer;
+		const encodedUtf8 = origBuffer
+			.from("héllo-🚀-世界", "utf8")
+			.toString("base64url");
 		try {
-			globalThis.fetch = (async () => {
-				fetchCount++;
-				return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
-			}) as any;
-
-			expect((await verifyToken(await signRs("kid-1"))).sub).toBe("alice");
-			expect(fetchCount).toBe(1);
-
-			// First unknown kid triggers a force refresh; second immediately hits 10s cooldown
-			await expect(verifyToken(await signRs("unknown-1"))).rejects.toThrow(
-				"No key found in JWKS for kid: unknown-1",
-			);
-			expect(fetchCount).toBe(2);
-
-			await expect(verifyToken(await signRs("unknown-2"))).rejects.toThrow(
-				"No key found in JWKS for kid: unknown-2",
-			);
-			expect(fetchCount).toBe(2);
+			(globalThis as any).Buffer = undefined;
+			expect(base64urlDecode(encodedUtf8)).toBe("héllo-🚀-世界");
 		} finally {
-			globalThis.fetch = origFetch;
+			globalThis.Buffer = origBuffer;
+		}
+
+		// Empty string on fallback env vars does not block fallback
+		const { config } = await import("~/config/index.js");
+		process.env.PROXY_SESSION_SECRET = "";
+		process.env.JWT_SECRET = "fallback-jwt-secret";
+		expect(config.auth.sessionSecret).toBe("fallback-jwt-secret");
+
+		process.env.JWT_AUDIENCE = "";
+		process.env.OAUTH_CLIENT_ID = "fallback-client-id";
+		expect(config.auth.audience).toBe("fallback-client-id");
+
+		// Invalid/negative MAX_WORKSPACES_PER_USER and numeric server/k8s/cors env vars fall back cleanly (never NaN)
+		const savedEnv = {
+			MAX_WORKSPACES_PER_USER: process.env.MAX_WORKSPACES_PER_USER,
+			PORT: process.env.PORT,
+			PROXY_KEEP_ALIVE: process.env.PROXY_KEEP_ALIVE,
+			DEFAULT_WORKSPACE_PORT: process.env.DEFAULT_WORKSPACE_PORT,
+			CORS_MAX_AGE: process.env.CORS_MAX_AGE,
+		};
+		try {
+			process.env.MAX_WORKSPACES_PER_USER = "not-a-number";
+			expect(config.auth.maxWorkspacesPerUser).toBe(0);
+			expect(Number.isNaN(config.auth.maxWorkspacesPerUser)).toBe(false);
+
+			process.env.MAX_WORKSPACES_PER_USER = "-3";
+			expect(config.auth.maxWorkspacesPerUser).toBe(0);
+
+			process.env.MAX_WORKSPACES_PER_USER = "5";
+			expect(config.auth.maxWorkspacesPerUser).toBe(5);
+
+			process.env.PORT = "";
+			expect(config.server.port).toBe(3000);
+			process.env.PORT = "99999";
+			expect(config.server.port).toBe(3000);
+
+			process.env.PROXY_KEEP_ALIVE = "";
+			expect(config.server.proxyKeepAlive).toBe(true);
+			process.env.PROXY_KEEP_ALIVE = "false";
+			expect(config.server.proxyKeepAlive).toBe(false);
+
+			process.env.DEFAULT_WORKSPACE_PORT = "bad";
+			expect(config.k8s.defaultWorkspacePort).toBeUndefined();
+			process.env.CORS_MAX_AGE = "-1";
+			expect(config.cors.maxAge).toBeUndefined();
+		} finally {
+			for (const [k, v] of Object.entries(savedEnv)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
 		}
 	});
 

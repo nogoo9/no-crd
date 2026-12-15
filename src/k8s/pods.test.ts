@@ -1,25 +1,18 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { errorResult } from "./errors.js";
+import { beforeEach, describe, expect, test } from "bun:test";
+import * as k8s from "@kubernetes/client-node";
+import { createFakeK8s, type FakeK8s } from "~/test-utils/index.js";
 import {
 	assertNoReservedPodLabels,
 	createPodFromArgs,
+	parseWorkspaceApis,
 	podToSummary,
 	provisionServiceAccount,
 } from "./pods.js";
 import type { PodCreateArgs } from "./schemas.js";
 
-const coreApi = {
-	createNamespacedServiceAccount: async () => ({}) as any,
-	createNamespacedPod: async () => ({}) as any,
-} as any;
-
-const kc = {
-	getCurrentCluster: () => null as any,
-} as any;
-
 describe("podToSummary", () => {
 	test("correctly maps a full V1Pod structure", () => {
-		const mockPod = {
+		const mockPod: k8s.V1Pod = {
 			metadata: {
 				name: "my-pod",
 				namespace: "my-ns",
@@ -27,21 +20,35 @@ describe("podToSummary", () => {
 				annotations: { desc: "hello" },
 			},
 			spec: {
-				containers: [{ name: "c1" }, { name: "c2" }],
+				containers: [
+					{ name: "c1", image: "nginx" },
+					{ name: "c2", image: "busybox" },
+				],
 				nodeName: "node-1",
 			},
 			status: {
 				phase: "Running",
 				podIP: "10.0.0.1",
 				containerStatuses: [
-					{ name: "c1", ready: true, restartCount: 1 },
-					{ name: "c2", ready: false, restartCount: 2 },
+					{
+						name: "c1",
+						ready: true,
+						restartCount: 1,
+						image: "nginx",
+						imageID: "id1",
+					},
+					{
+						name: "c2",
+						ready: false,
+						restartCount: 2,
+						image: "busybox",
+						imageID: "id2",
+					},
 				],
 			},
 		};
 
-		const summary = podToSummary(mockPod as any);
-		expect(summary).toEqual({
+		expect(podToSummary(mockPod)).toEqual({
 			name: "my-pod",
 			namespace: "my-ns",
 			phase: "Running",
@@ -56,9 +63,7 @@ describe("podToSummary", () => {
 	});
 
 	test("handles missing statuses and lists gracefully", () => {
-		const mockPod = {};
-		const summary = podToSummary(mockPod as any);
-		expect(summary).toEqual({
+		expect(podToSummary({})).toEqual({
 			name: "",
 			namespace: "",
 			phase: "",
@@ -74,54 +79,35 @@ describe("podToSummary", () => {
 });
 
 describe("provisionServiceAccount", () => {
-	afterEach(() => {
-		spyOn(coreApi, "createNamespacedServiceAccount").mockRestore();
+	let fake: FakeK8s;
+
+	beforeEach(() => {
+		fake = createFakeK8s();
 	});
 
-	test("creates service account successfully", async () => {
-		const mockCreate = spyOn(
-			coreApi,
-			"createNamespacedServiceAccount",
-		).mockResolvedValue({} as any);
-
+	test("creates service account with EKS IAM role annotation in FakeK8s", async () => {
 		const result = await provisionServiceAccount(
-			coreApi,
+			fake.coreApi,
 			"default",
 			"user-123",
 			"arn:aws:iam::111122223333:role/my-role",
 		);
 
 		expect(result).toBe("ws-sa-user-123");
-		expect(mockCreate).toHaveBeenCalledTimes(1);
-		expect(mockCreate.mock.calls[0][0]).toEqual({
-			namespace: "default",
-			body: {
-				apiVersion: "v1",
-				kind: "ServiceAccount",
-				metadata: {
-					name: "ws-sa-user-123",
-					namespace: "default",
-					annotations: {
-						"eks.amazonaws.com/role-arn":
-							"arn:aws:iam::111122223333:role/my-role",
-					},
-					labels: {
-						"nogoo9/workspace-id": "user-123",
-						"nogoo9/managed-by": "nogoo9-spawner",
-					},
-				},
-			},
+		const sa = fake.getServiceAccount("ws-sa-user-123", "default");
+		expect(sa).toBeDefined();
+		expect(sa?.metadata?.annotations).toEqual({
+			"eks.amazonaws.com/role-arn": "arn:aws:iam::111122223333:role/my-role",
+		});
+		expect(sa?.metadata?.labels).toEqual({
+			"nogoo9/workspace-id": "user-123",
+			"nogoo9/managed-by": "nogoo9-spawner",
 		});
 	});
 
-	test("creates service account with userSub successfully", async () => {
-		const mockCreate = spyOn(
-			coreApi,
-			"createNamespacedServiceAccount",
-		).mockResolvedValue({} as any);
-
+	test("creates service account with userSub label and annotation", async () => {
 		const result = await provisionServiceAccount(
-			coreApi,
+			fake.coreApi,
 			"default",
 			"user-123",
 			"arn:aws:iam::111122223333:role/my-role",
@@ -129,79 +115,75 @@ describe("provisionServiceAccount", () => {
 		);
 
 		expect(result).toBe("ws-sa-user-123");
-		expect(mockCreate).toHaveBeenCalledTimes(1);
-		expect(mockCreate.mock.calls[0][0]).toEqual({
-			namespace: "default",
-			body: {
-				apiVersion: "v1",
-				kind: "ServiceAccount",
-				metadata: {
-					name: "ws-sa-user-123",
-					namespace: "default",
-					annotations: {
-						"eks.amazonaws.com/role-arn":
-							"arn:aws:iam::111122223333:role/my-role",
-						"nogoo9/user-sub": "my-user-sub",
-					},
-					labels: {
-						"nogoo9/workspace-id": "user-123",
-						"nogoo9/managed-by": "nogoo9-spawner",
-						"nogoo9/user-sub": "my-user-sub",
-					},
-				},
-			},
+		const sa = fake.getServiceAccount("ws-sa-user-123", "default");
+		expect(sa?.metadata?.annotations).toEqual({
+			"eks.amazonaws.com/role-arn": "arn:aws:iam::111122223333:role/my-role",
+			"nogoo9/user-sub": "my-user-sub",
+		});
+		expect(sa?.metadata?.labels).toEqual({
+			"nogoo9/workspace-id": "user-123",
+			"nogoo9/managed-by": "nogoo9-spawner",
+			"nogoo9/user-sub": "my-user-sub",
 		});
 	});
 
-	test("ignores 409 Conflict error", async () => {
-		const mockCreate = spyOn(
-			coreApi,
-			"createNamespacedServiceAccount",
-		).mockRejectedValue({
-			response: { statusCode: 409 },
-		});
+	test("ignores 409 AlreadyExists from existing SA and from v1.4 ApiException", async () => {
+		fake.putServiceAccount(
+			{ metadata: { name: "ws-sa-user-123", namespace: "default" } },
+			"default",
+		);
 
-		const result = await provisionServiceAccount(
-			coreApi,
+		const existingRes = await provisionServiceAccount(
+			fake.coreApi,
 			"default",
 			"user-123",
 			"arn:aws:iam::111122223333:role/my-role",
 		);
+		expect(existingRes).toBe("ws-sa-user-123");
 
-		expect(result).toBe("ws-sa-user-123");
-		expect(mockCreate).toHaveBeenCalledTimes(1);
+		fake.injectFault("createNamespacedServiceAccount", {
+			error: new k8s.ApiException(
+				409,
+				"Conflict",
+				{ kind: "Status", reason: "AlreadyExists" },
+				{},
+			),
+			times: 1,
+		});
+		const apiExRes = await provisionServiceAccount(
+			fake.coreApi,
+			"default",
+			"user-456",
+		);
+		expect(apiExRes).toBe("ws-sa-user-456");
 	});
 
-	test("throws non-409 errors", async () => {
-		const error = {
-			response: { statusCode: 500 },
-			message: "Internal Server Error",
-		};
-		const mockCreate = spyOn(
-			coreApi,
-			"createNamespacedServiceAccount",
-		).mockRejectedValue(error);
+	test("throws non-409 errors including v1.4 ApiException 500", async () => {
+		const apiErr = new k8s.ApiException(
+			500,
+			"Internal Server Error",
+			{ kind: "Status", message: "boom" },
+			{},
+		);
+		fake.injectFault("createNamespacedServiceAccount", {
+			error: apiErr,
+			times: 1,
+		});
 
 		await expect(
 			provisionServiceAccount(
-				coreApi,
+				fake.coreApi,
 				"default",
 				"user-123",
 				"arn:aws:iam::111122223333:role/my-role",
 			),
-		).rejects.toEqual(error);
-		expect(mockCreate).toHaveBeenCalledTimes(1);
+		).rejects.toThrow("HTTP-Code: 500");
 	});
 
 	test("omits EKS annotation when roleArn is omitted and normalizes long workspaceId", async () => {
-		const mockCreate = spyOn(
-			coreApi,
-			"createNamespacedServiceAccount",
-		).mockResolvedValue({} as any);
-
 		const longId = `Upper_${"a".repeat(70)}`;
 		const result = await provisionServiceAccount(
-			coreApi,
+			fake.coreApi,
 			"nogoo9",
 			longId,
 			undefined,
@@ -210,11 +192,11 @@ describe("provisionServiceAccount", () => {
 
 		expect(result.length).toBeLessThanOrEqual(63);
 		expect(result).toMatch(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/);
-		const body = (mockCreate.mock.calls[0][0] as any).body;
+		const sa = fake.getServiceAccount(result, "nogoo9");
 		expect(
-			body.metadata.annotations["eks.amazonaws.com/role-arn"],
+			sa?.metadata?.annotations?.["eks.amazonaws.com/role-arn"],
 		).toBeUndefined();
-		expect(body.metadata.annotations["nogoo9/user-sub"]).toBe("alice");
+		expect(sa?.metadata?.annotations?.["nogoo9/user-sub"]).toBe("alice");
 	});
 });
 
@@ -242,79 +224,9 @@ describe("assertNoReservedPodLabels", () => {
 	});
 });
 
-describe("errorResult", () => {
-	afterEach(() => {
-		spyOn(kc, "getCurrentCluster").mockRestore();
-	});
-
-	test("formats standard Error", () => {
-		const err = new Error("something went wrong");
-		expect(errorResult(kc, err)).toEqual({
-			content: [{ type: "text", text: "Error: something went wrong" }],
-			isError: true,
-			code: 500,
-			message: "something went wrong",
-		});
-	});
-
-	test("formats Kubernetes HTTP error", () => {
-		const err = {
-			response: { statusCode: 404, body: { message: "Not Found" } },
-		};
-		expect(errorResult(kc, err)).toEqual({
-			content: [
-				{ type: "text", text: 'Error: HTTP 404: {"message":"Not Found"}' },
-			],
-			isError: true,
-			code: 404,
-			message: 'HTTP 404: {"message":"Not Found"}',
-		});
-	});
-
-	test("formats connection/timeout error with cluster server info", () => {
-		spyOn(kc, "getCurrentCluster").mockReturnValue({
-			server: "https://my-k8s-cluster:6443",
-			name: "my-cluster",
-		} as any);
-
-		const err = new Error("connect ECONNREFUSED 127.0.0.1:6443");
-		expect(errorResult(kc, err)).toEqual({
-			content: [
-				{
-					type: "text",
-					text: "Error: Cannot reach Kubernetes API server at https://my-k8s-cluster:6443. Is your cluster running? Run: kubectl cluster-info",
-				},
-			],
-			isError: true,
-			code: 503,
-			message:
-				"Cannot reach Kubernetes API server at https://my-k8s-cluster:6443. Is your cluster running? Run: kubectl cluster-info",
-		});
-	});
-
-	test("formats string/unknown error types", () => {
-		expect(errorResult(kc, "unknown fatal error")).toEqual({
-			content: [{ type: "text", text: "Error: unknown fatal error" }],
-			isError: true,
-			code: 500,
-			message: "unknown fatal error",
-		});
-	});
-});
-
 describe("createPodFromArgs", () => {
-	afterEach(() => {
-		spyOn(coreApi, "createNamespacedPod").mockRestore();
-	});
-
-	test("submits constructed Pod and returns success summary", async () => {
-		const mockCreate = spyOn(coreApi, "createNamespacedPod").mockResolvedValue({
-			metadata: {
-				name: "submitted-pod-name",
-				namespace: "submitted-pod-ns",
-			},
-		} as any);
-
+	test("submits constructed Pod to FakeK8s and returns success summary", async () => {
+		const fake = createFakeK8s();
 		const args: PodCreateArgs = {
 			containers: [{ name: "app", image: "nginx:1.25" }],
 			labels: { "session-id": "sess-1" },
@@ -322,34 +234,68 @@ describe("createPodFromArgs", () => {
 		};
 
 		const result = await createPodFromArgs(
-			coreApi,
+			fake.coreApi,
 			"target-ns",
 			"test-pod",
 			args,
 		);
 
 		expect(result).toEqual({
-			text: "Created pod submitted-pod-name in namespace submitted-pod-ns",
-			name: "submitted-pod-name",
-			namespace: "submitted-pod-ns",
+			text: "Created pod test-pod in namespace target-ns",
+			name: "test-pod",
+			namespace: "target-ns",
 		});
 
-		expect(mockCreate).toHaveBeenCalledTimes(1);
-		expect(mockCreate.mock.calls[0][0]).toEqual({
-			namespace: "target-ns",
-			body: {
-				apiVersion: "v1",
-				kind: "Pod",
-				metadata: {
-					name: "test-pod",
-					namespace: "target-ns",
-					labels: { "session-id": "sess-1" },
-				},
-				spec: {
-					containers: [{ name: "app", image: "nginx:1.25" }],
-					restartPolicy: "OnFailure",
-				},
-			},
+		const created = fake.getPod("test-pod", "target-ns");
+		expect(created).toBeDefined();
+		expect(created?.metadata?.labels).toEqual({ "session-id": "sess-1" });
+		expect(created?.spec?.containers).toEqual([
+			{ name: "app", image: "nginx:1.25" },
+		]);
+		expect(created?.spec?.restartPolicy).toBe("OnFailure");
+	});
+});
+
+describe("parseWorkspaceApis", () => {
+	test("parses workspace API annotations with default visibility rules and skips unsafe keys", () => {
+		const apis = parseWorkspaceApis({
+			"nogoo9/api.stats.port": "8080",
+			"nogoo9/api.last-activity.port": "8081",
+			"nogoo9/api.preview.port": "3000",
+			"nogoo9/api.preview.path": "/app",
+			"nogoo9/api.preview.desc": "Web App",
+			"nogoo9/api.preview.method": "GET",
+			"nogoo9/api.noport.path": "/ignored",
+			__proto__: "bad",
 		});
+
+		expect(apis).toContainEqual({
+			name: "stats",
+			port: "8080",
+			path: "/",
+			desc: undefined,
+			method: undefined,
+			refresh: undefined,
+			visibility: "admin",
+		});
+		expect(apis).toContainEqual({
+			name: "last-activity",
+			port: "8081",
+			path: "/",
+			desc: undefined,
+			method: undefined,
+			refresh: undefined,
+			visibility: "admin",
+		});
+		expect(apis).toContainEqual({
+			name: "preview",
+			port: "3000",
+			path: "/app",
+			desc: "Web App",
+			method: "GET",
+			refresh: undefined,
+			visibility: "private",
+		});
+		expect(apis.find((a) => a.name === "noport")).toBeUndefined();
 	});
 });

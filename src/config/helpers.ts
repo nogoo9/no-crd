@@ -29,20 +29,29 @@ export function resolveBuiltinDir(metaUrl: string, dirName: string): string {
 }
 
 /**
- * Resolves the first environment variable in the list that is defined and non-empty.
+ * Resolves the first environment variable in the list that is defined and non-empty
+ * (unless `options.allowEmpty` is true for single-key opt-out fields).
  *
  * @param env A single environment variable key or list of keys to resolve.
+ * @param options Optional resolution flags.
  * @returns Resolves to the value of the environment variable, or undefined.
  */
-export function getEnv(env: string | string[]): string | undefined {
+export function getEnv(
+	env: string | string[],
+	options?: { allowEmpty?: boolean },
+): string | undefined {
+	const allowEmpty = options?.allowEmpty ?? false;
 	if (Array.isArray(env)) {
 		for (const key of env) {
 			const val = process.env[key];
-			if (val !== undefined && val !== "") return val;
+			if (val !== undefined && (allowEmpty || val !== "")) return val;
 		}
 		return undefined;
 	}
-	return process.env[env];
+	const val = process.env[env];
+	if (val === undefined) return undefined;
+	if (!allowEmpty && val === "") return undefined;
+	return val;
 }
 
 export type ConfigValueType<T> = {

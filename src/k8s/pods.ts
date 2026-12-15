@@ -39,7 +39,7 @@ export function podToSummary(pod: k8s.V1Pod) {
 		total: pod.spec?.containers?.length ?? 0,
 		restarts:
 			pod.status?.containerStatuses?.reduce(
-				(s, cs) => s + cs.restartCount,
+				(s, cs) => s + (cs.restartCount ?? 0),
 				0,
 			) ?? 0,
 		podIP: pod.status?.podIP ?? "",
@@ -229,7 +229,9 @@ export function parseWorkspaceApis(
 	const apisMap = new Map<string, Partial<WorkspaceApi>>();
 
 	for (const [key, value] of Object.entries(annotations)) {
-		if (key === "__proto__" || key === "constructor") continue;
+		if (key === "__proto__" || key === "constructor" || key === "prototype") {
+			continue;
+		}
 		if (key.startsWith(ANNOTATION_KEYS.PORT_PREFIX)) {
 			const rest = key.substring(ANNOTATION_KEYS.PORT_PREFIX.length);
 			const match = rest.match(

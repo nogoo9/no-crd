@@ -23,7 +23,7 @@ The server dynamically checks these permissions at startup (unless disabled via 
 
 | Required Verb | Associated MCP Tools | Description / Purpose |
 |---|---|---|
-| `list` | `get_workspace_events` |  |
+| `list` | `get_workspace_events` | List pod lifecycle events. |
 
 ### Resource: `namespaces`
 
@@ -37,9 +37,9 @@ The server dynamically checks these permissions at startup (unless disabled via 
 |---|---|---|
 | `create` | `create_pod`, `create_pod_from_template`, `spawn_workspace`, `upgrade_all_workspaces`, `upgrade_workspace` | Provision and deploy new pods or workspace sandboxes. |
 | `delete` | `delete_pod`, `stop_workspace`, `upgrade_all_workspaces`, `upgrade_workspace` | Terminate and clean up pods or workspace sandboxes. |
-| `get` | `get_pod`, `get_workspace`, `upgrade_workspace` | Retrieve detailed JSON spec for a specific pod. |
-| `list` | `list_pods`, `list_workspaces`, `upgrade_all_workspaces` | Retrieve lists of pods or agent workspace pods. |
-| `patch` | `patch_pod` | Strategic merge patch labels, annotations, or resource requests/limits. |
+| `get` | `delete_pod`, `get_pod`, `get_pod_logs`, `patch_pod`, `upgrade_all_workspaces`, `upgrade_workspace` | Retrieve detailed JSON spec for a specific pod. |
+| `list` | `get_workspace`, `get_workspace_events`, `list_pods`, `list_workspaces`, `spawn_workspace`, `stop_workspace`, `upgrade_all_workspaces`, `upgrade_workspace` | Retrieve lists of pods or agent workspace pods. |
+| `patch` | `patch_pod`, `upgrade_all_workspaces`, `upgrade_workspace` | Strategic merge patch labels, annotations, or resource requests/limits. |
 
 ### Resource: `pods/log`
 

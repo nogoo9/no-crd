@@ -114,7 +114,7 @@ The server and command-line utility are configurable using CLI options or enviro
 | CLI Option | Environment Variable | Default | Allowed Values | Description |
 |---|---|---|---|---|
 | `--cors-origin` | `CORS_ALLOWED_ORIGIN`, `CORS_ORIGIN` | `*` | String | CORS Allowed Origin header. |
-| `--cors-methods` | `CORS_ALLOWED_METHODS`, `CORS_METHODS` | `GET, POST, OPTIONS` | String | CORS Allowed Methods header. |
+| `--cors-methods` | `CORS_ALLOWED_METHODS`, `CORS_METHODS` | `GET, POST, PUT, PATCH, DELETE, OPTIONS` | String | CORS Allowed Methods header. |
 | `--cors-headers` | `CORS_ALLOWED_HEADERS`, `CORS_HEADERS` | `Content-Type, Authorization, mcp-protocol-version, mcp-session-id` | String | CORS Allowed Headers header. |
 | `--cors-allow-credentials` | `CORS_ALLOW_CREDENTIALS`, `CORS_CREDENTIALS` | `false` | `true`, `false` | Enable CORS Access-Control-Allow-Credentials header. |
 | `--cors-expose-headers` | `CORS_EXPOSED_HEADERS`, `CORS_EXPOSED` | `mcp-session-id, x-refreshed-token` | String | Custom CORS Access-Control-Expose-Headers header. |
@@ -213,7 +213,7 @@ Below is the mapping showing which Kubernetes API resources and verbs each MCP t
 
 | Required Verb | Associated MCP Tools | Description / Purpose |
 |---|---|---|
-| `list` | `get_workspace_events` |  |
+| `list` | `get_workspace_events` | List pod lifecycle events. |
 
 ### Resource: `namespaces`
 
@@ -227,9 +227,9 @@ Below is the mapping showing which Kubernetes API resources and verbs each MCP t
 |---|---|---|
 | `create` | `create_pod`, `create_pod_from_template`, `spawn_workspace`, `upgrade_all_workspaces`, `upgrade_workspace` | Provision and deploy new pods or workspace sandboxes. |
 | `delete` | `delete_pod`, `stop_workspace`, `upgrade_all_workspaces`, `upgrade_workspace` | Terminate and clean up pods or workspace sandboxes. |
-| `get` | `get_pod`, `get_workspace`, `upgrade_workspace` | Retrieve detailed JSON spec for a specific pod. |
-| `list` | `list_pods`, `list_workspaces`, `upgrade_all_workspaces` | Retrieve lists of pods or agent workspace pods. |
-| `patch` | `patch_pod` | Strategic merge patch labels, annotations, or resource requests/limits. |
+| `get` | `delete_pod`, `get_pod`, `get_pod_logs`, `patch_pod`, `upgrade_all_workspaces`, `upgrade_workspace` | Retrieve detailed JSON spec for a specific pod. |
+| `list` | `get_workspace`, `get_workspace_events`, `list_pods`, `list_workspaces`, `spawn_workspace`, `stop_workspace`, `upgrade_all_workspaces`, `upgrade_workspace` | Retrieve lists of pods or agent workspace pods. |
+| `patch` | `patch_pod`, `upgrade_all_workspaces`, `upgrade_workspace` | Strategic merge patch labels, annotations, or resource requests/limits. |
 
 ### Resource: `pods/log`
 

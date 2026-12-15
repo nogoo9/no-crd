@@ -1,7 +1,12 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { I } from "~/ui/icons.js";
 import type { Workspace } from "~/ui/types.js";
-import { formatRelativeTime } from "~/ui/utils.js";
+import {
+	buildWorkspaceRouteUrl,
+	formatRelativeTime,
+	normalizeRoutePath,
+	parseRefreshIntervalMs,
+} from "~/ui/utils.js";
 
 export interface WorkspaceCardProps {
 	ws: Workspace;
@@ -12,6 +17,7 @@ export interface WorkspaceCardProps {
 	currentUser: string;
 	workspaceOpenMode: "tab" | "inline";
 	isAdmin?: boolean;
+	authEnabled?: boolean;
 	onStop: () => void;
 	onUpgrade: () => void;
 	onShowLogs: () => void;
@@ -35,14 +41,34 @@ export function WorkspaceCard({
 	onOpenDetails,
 	onShowPreview,
 	isAdmin = false,
+	authEnabled = true,
 }: WorkspaceCardProps) {
-	const pathPart = ws.workspacePath || ws.previewPath || "/";
-	const cleanPath = pathPart.startsWith("/") ? pathPart : `/${pathPart}`;
-	const openUrl = `${basePath}/route/${ws.id}${cleanPath}`;
-	const isOwner = !ws.userSub || ws.userSub === currentUser;
+	const openUrl = buildWorkspaceRouteUrl(
+		basePath,
+		ws.id,
+		ws.workspacePath || ws.previewPath || "/",
+	);
+	const isOwner = !ws.userSub || !authEnabled || ws.userSub === currentUser;
 
 	const [stats, setStats] = useState<Record<string, any> | null>(null);
 	const [lastActivity, setLastActivity] = useState<number | null>(null);
+	const activeTokenRef = useRef(activeToken);
+	activeTokenRef.current = activeToken;
+
+	const statsApi = ws.apis?.find((a) => a.name === "stats");
+	const activityApi = ws.apis?.find(
+		(a) => a.name === "last_activity" || a.name === "last-activity",
+	);
+	const statsApiPath = statsApi?.path ? normalizeRoutePath(statsApi.path) : "";
+	const statsRefreshStr =
+		statsApi?.refresh || ws.annotations?.["nogoo9/api.stats.refresh"] || "30s";
+	const activityApiPath = activityApi?.path
+		? normalizeRoutePath(activityApi.path)
+		: "";
+	const activityRefreshStr =
+		activityApi?.refresh ||
+		ws.annotations?.["nogoo9/api.last_activity.refresh"] ||
+		"30s";
 
 	useEffect(() => {
 		if (ws.status !== "Running") {
@@ -51,19 +77,21 @@ export function WorkspaceCard({
 			return;
 		}
 
-		const statsApi = ws.apis?.find((a) => a.name === "stats");
-		const activityApi = ws.apis?.find(
-			(a) => a.name === "last_activity" || a.name === "last-activity",
-		);
+		let statsIntervalId: ReturnType<typeof setInterval> | null = null;
+		let activityIntervalId: ReturnType<typeof setInterval> | null = null;
 
-		let statsIntervalId: any = null;
-		let activityIntervalId: any = null;
+		const buildHeaders = (): Record<string, string> => {
+			const tok = activeTokenRef.current;
+			return tok ? { Authorization: `Bearer ${tok}` } : {};
+		};
 
 		const fetchStats = async () => {
-			if (!statsApi) return;
+			if (!statsApiPath) return;
 			try {
-				const q = activeToken ? `?token=${encodeURIComponent(activeToken)}` : "";
-				const res = await fetch(`${basePath}/route/${ws.id}${statsApi.path}${q}`);
+				const res = await fetch(`${basePath}/route/${ws.id}${statsApiPath}`, {
+					headers: buildHeaders(),
+					credentials: "same-origin",
+				});
 				if (res.ok) {
 					const data = await res.json();
 					if (data && data.stats) {
@@ -74,10 +102,15 @@ export function WorkspaceCard({
 		};
 
 		const fetchActivity = async () => {
-			if (!activityApi) return;
+			if (!activityApiPath) return;
 			try {
-				const q = activeToken ? `?token=${encodeURIComponent(activeToken)}` : "";
-				const res = await fetch(`${basePath}/route/${ws.id}${activityApi.path}${q}`);
+				const res = await fetch(
+					`${basePath}/route/${ws.id}${activityApiPath}`,
+					{
+						headers: buildHeaders(),
+						credentials: "same-origin",
+					},
+				);
 				if (res.ok) {
 					const data = await res.json();
 					if (data && data.last_activity) {
@@ -87,40 +120,23 @@ export function WorkspaceCard({
 			} catch (_) {}
 		};
 
-		const statsRefreshStr =
-			statsApi?.refresh || ws.annotations?.["nogoo9/api.stats.refresh"] || "30s";
-		const activityRefreshStr =
-			activityApi?.refresh ||
-			ws.annotations?.["nogoo9/api.last_activity.refresh"] ||
-			"30s";
-
-		if (statsApi) {
+		if (statsApiPath) {
 			void fetchStats();
-			if (statsRefreshStr !== "init") {
-				let ms = 30000;
-				if (statsRefreshStr.endsWith("s")) ms = Number.parseInt(statsRefreshStr) * 1000;
-				else if (statsRefreshStr.endsWith("m"))
-					ms = Number.parseInt(statsRefreshStr) * 60 * 1000;
-				if (!Number.isNaN(ms) && ms > 0) {
-					statsIntervalId = setInterval(() => {
-						void fetchStats();
-					}, ms);
-				}
+			const ms = parseRefreshIntervalMs(statsRefreshStr, 30000);
+			if (ms !== null) {
+				statsIntervalId = setInterval(() => {
+					void fetchStats();
+				}, ms);
 			}
 		}
 
-		if (activityApi) {
+		if (activityApiPath) {
 			void fetchActivity();
-			if (activityRefreshStr !== "init") {
-				let ms = 30000;
-				if (activityRefreshStr.endsWith("s")) ms = Number.parseInt(activityRefreshStr) * 1000;
-				else if (activityRefreshStr.endsWith("m"))
-					ms = Number.parseInt(activityRefreshStr) * 60 * 1000;
-				if (!Number.isNaN(ms) && ms > 0) {
-					activityIntervalId = setInterval(() => {
-						void fetchActivity();
-					}, ms);
-				}
+			const ms = parseRefreshIntervalMs(activityRefreshStr, 30000);
+			if (ms !== null) {
+				activityIntervalId = setInterval(() => {
+					void fetchActivity();
+				}, ms);
 			}
 		}
 
@@ -128,7 +144,15 @@ export function WorkspaceCard({
 			if (statsIntervalId) clearInterval(statsIntervalId);
 			if (activityIntervalId) clearInterval(activityIntervalId);
 		};
-	}, [ws.status, ws.id, ws.apis, ws.annotations, basePath, activeToken]);
+	}, [
+		ws.status,
+		ws.id,
+		statsApiPath,
+		statsRefreshStr,
+		activityApiPath,
+		activityRefreshStr,
+		basePath,
+	]);
 
 	const getStatusColorClass = () => {
 		if (ws.status === "Running")

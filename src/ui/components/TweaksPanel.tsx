@@ -9,15 +9,12 @@ export interface TweaksWidgetPanelProps {
 	availableThemes: Array<{ id: string; name: string }>;
 	open: boolean;
 	workspaceOpenMode: "tab" | "inline";
-	isAutoRefresh: boolean;
 	mcpRefreshInterval: number;
-	isLoggedIn?: boolean;
 	onThemeChange: (t: string) => void;
 	onCustomThemeChange: (ct: string) => void;
 	onDensityChange: (d: string) => void;
 	onAccentChange: (a: string) => void;
 	onWorkspaceOpenModeChange: (mode: "tab" | "inline") => void;
-	onAutoRefreshChange: (enabled: boolean) => void;
 	onMcpRefreshIntervalChange: (intervalSec: number) => void;
 	onClose: () => void;
 }
@@ -30,15 +27,12 @@ export function TweaksWidgetPanel({
 	availableThemes,
 	open,
 	workspaceOpenMode,
-	isAutoRefresh,
 	mcpRefreshInterval,
-	isLoggedIn = true,
 	onThemeChange,
 	onCustomThemeChange,
 	onDensityChange,
 	onAccentChange,
 	onWorkspaceOpenModeChange,
-	onAutoRefreshChange,
 	onMcpRefreshIntervalChange,
 	onClose,
 }: TweaksWidgetPanelProps) {
@@ -136,45 +130,6 @@ export function TweaksWidgetPanel({
 							<span>{opt.label}</span>
 						</button>
 					))}
-				</div>
-			</div>
-
-			<div className={`space-y-1 text-left ${!isLoggedIn ? "opacity-50" : ""}`}>
-				<div className="flex items-center justify-between">
-					<label className="text-[10px] font-bold text-[var(--ink-3)] uppercase tracking-wider">
-						Auto-Relogin
-					</label>
-					{!isLoggedIn && (
-						<span className="text-[9px] text-amber-500 font-mono">Requires Sign In</span>
-					)}
-				</div>
-				<div className="flex gap-2 bg-[var(--surface)] p-1 rounded-lg">
-					<button
-						disabled={!isLoggedIn}
-						onClick={() => onAutoRefreshChange(true)}
-						className={`flex-1 py-1 text-xs font-semibold rounded-md text-center transition-colors flex items-center justify-center gap-1 ${
-							!isLoggedIn
-								? "cursor-not-allowed text-[var(--ink-3)]"
-								: isAutoRefresh
-								? "bg-[var(--card)] text-emerald-600 dark:text-emerald-400 shadow-xs font-bold cursor-pointer"
-								: "text-[var(--ink-3)] cursor-pointer"
-						}`}
-					>
-						<span>On</span>
-					</button>
-					<button
-						disabled={!isLoggedIn}
-						onClick={() => onAutoRefreshChange(false)}
-						className={`flex-1 py-1 text-xs font-semibold rounded-md text-center transition-colors flex items-center justify-center gap-1 ${
-							!isLoggedIn
-								? "cursor-not-allowed text-[var(--ink-3)]"
-								: !isAutoRefresh
-								? "bg-[var(--card)] text-[var(--ink)] shadow-xs font-bold cursor-pointer"
-								: "text-[var(--ink-3)] cursor-pointer"
-						}`}
-					>
-						<span>Off</span>
-					</button>
 				</div>
 			</div>
 

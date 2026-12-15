@@ -10,10 +10,11 @@ import {
 	resolveCookieSecure,
 } from "~/auth/index.js";
 import { ANNOTATION_KEYS, config } from "~/config/index.js";
-import { isAdminUser, requestContextStore } from "~/k8s/index.js";
+import { requestContextStore } from "~/k8s/index.js";
 import {
 	buildOAuthProtectedResourceMetadata,
 	getBasePrefix,
+	getRequestHostAndProto,
 	setCorsHeaders,
 } from "~/server/helpers.js";
 import { APP_VERSION } from "~/version.js";
@@ -100,12 +101,16 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 	) => {
 		setCorsHeaders(reply);
 		const secureCookie = resolveCookieSecure(request);
+		const sessionCookiePath = `${basePrefix}/`;
 
 		appendSetCookie(reply, formatClearCookie("nocr_token", "/", secureCookie));
-		appendSetCookie(reply, formatClearCookie("nocr_sess", "/", secureCookie));
 		appendSetCookie(
 			reply,
-			formatClearCookie("nocr_refresh", "/", secureCookie),
+			formatClearCookie("nocr_sess", sessionCookiePath, secureCookie),
+		);
+		appendSetCookie(
+			reply,
+			formatClearCookie("nocr_refresh", sessionCookiePath, secureCookie),
 		);
 
 		const jwtPayload = (request as any).jwtPayload as
@@ -113,32 +118,22 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 			| undefined;
 		if (config.auth.enabled && jwtPayload) {
 			try {
-				let isAdmin = false;
+				let userSub = "";
+				let canQuery = false;
 				try {
-					isAdmin = isAdminUser(jwtPayload);
+					userSub = extractUserIdentity(jwtPayload, config.auth.subJsonPath);
+					canQuery = Boolean(userSub);
 				} catch (err) {
 					if (!(err instanceof InvalidUserIdentityError)) {
-						throw err;
+						logger.debug("Skipping workspace cookie clear on logout: {error}", {
+							error: err,
+						});
 					}
-					isAdmin = false;
-				}
-
-				let labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace`;
-				let canQuery = isAdmin;
-				if (!isAdmin) {
-					try {
-						const userSub = extractUserIdentity(
-							jwtPayload,
-							config.auth.subJsonPath,
-						);
-						labelSelector += `,${ANNOTATION_KEYS.USER_SUB}=${userSub}`;
-						canQuery = true;
-					} catch {
-						canQuery = false;
-					}
+					canQuery = false;
 				}
 
 				if (canQuery) {
+					const labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.USER_SUB}=${userSub}`;
 					const { DEFAULT_NAMESPACE, MODE, resolveNamespace } = await import(
 						"~/k8s/index.js"
 					);
@@ -189,15 +184,19 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 	) => {
 		setCorsHeaders(reply);
 
-		const { refresh_token, refresh_expires_in } = request.body as {
-			refresh_token?: string;
-			refresh_expires_in?: number;
-		};
-		if (!refresh_token) {
+		const body =
+			request.body &&
+			typeof request.body === "object" &&
+			!Array.isArray(request.body)
+				? (request.body as Record<string, unknown>)
+				: null;
+		const refresh_token = body?.refresh_token;
+		const refresh_expires_in = body?.refresh_expires_in;
+		if (typeof refresh_token !== "string" || refresh_token.trim() === "") {
 			reply.status(400);
 			return reply.send({
 				error: "Bad Request",
-				message: "Missing refresh_token in request body",
+				message: "Missing or invalid refresh_token in request body",
 			});
 		}
 
@@ -225,7 +224,7 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 					"nocr_refresh",
 					encrypted,
 					{
-						path: "/",
+						path: `${basePrefix}/`,
 						httpOnly: true,
 						sameSite: "Lax",
 						maxAge: refreshTtl,
@@ -292,9 +291,8 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 
 	// MCP event-stream and tool call handlers
 	const mcpHandler = async (request: FastifyRequest, reply: FastifyReply) => {
-		const host = request.headers.host || `${request.hostname}:${request.port}`;
-		const protocol = request.protocol || "http";
-		const fullUrl = `${protocol}://${host}${request.url}`;
+		const { host, proto } = getRequestHostAndProto(request);
+		const fullUrl = `${proto}://${host}${request.url}`;
 
 		const standardHeaders = new Headers();
 		for (const [key, value] of Object.entries(request.headers)) {
@@ -308,7 +306,11 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 		}
 
 		let body: any;
-		if (request.method !== "GET" && request.method !== "HEAD") {
+		if (
+			request.method !== "GET" &&
+			request.method !== "HEAD" &&
+			request.method !== "DELETE"
+		) {
 			if (request.body !== undefined) {
 				if (
 					typeof request.body === "string" ||
@@ -328,65 +330,126 @@ export function registerMcpRoutes(api: FastifyInstance, deps: RouteDeps): void {
 			body: body,
 		});
 
-		const { transport } = await deps.getMcpServerAndTransport(standardReq);
-		const res = await requestContextStore.run(
-			{ jwtPayload: (request as any).jwtPayload },
-			() => transport.handleRequest(standardReq),
-		);
-
-		reply.status(res.status);
-		res.headers.forEach((value: string, key: string) => {
-			reply.header(key, value);
-		});
-
-		setCorsHeaders(reply);
-		reply.header("X-Accel-Buffering", "no");
-
-		if (res.body) {
-			const contentType = res.headers.get("content-type");
-			if (res.status === 200 && contentType?.includes("text/event-stream")) {
-				reply.raw.writeHead(res.status, reply.getHeaders() as any);
-				reply.raw.write(": keep-alive\n\n");
-				const reader = res.body.getReader();
-				try {
-					while (true) {
-						const { done, value } = await reader.read();
-						if (done) break;
-						reply.raw.write(value);
-					}
-				} catch (err) {
-					logger.error("Error reading stream: {error}", { error: err });
-				} finally {
-					reader.releaseLock();
-				}
-				reply.raw.end();
-			} else {
-				const arrayBuffer = await res.arrayBuffer();
-				// Safe: This is an internal routing proxy forwarding binary payload/streams from the workspace pod, not executing user input as HTML.
-				// nosemgrep: javascript.express.security.audit.xss.direct-response-write.direct-response-write
-				reply.send(Buffer.from(arrayBuffer));
+		let ownerSub: string | undefined;
+		if (config.auth.enabled && (request as any).jwtPayload) {
+			try {
+				ownerSub = extractUserIdentity(
+					(request as any).jwtPayload,
+					config.auth.subJsonPath,
+				);
+			} catch {
+				ownerSub = undefined;
 			}
-		} else {
-			reply.send();
+		}
+
+		const resolved = await deps.getMcpServerAndTransport(standardReq, ownerSub);
+		if (!resolved.ok) {
+			setCorsHeaders(reply);
+			if (resolved.allow) {
+				reply.header("Allow", resolved.allow);
+			}
+			reply.status(resolved.status);
+			return reply.send({
+				jsonrpc: "2.0",
+				error: {
+					code: resolved.status === 404 ? -32001 : -32000,
+					message: resolved.message,
+				},
+				id: null,
+			});
+		}
+
+		const { server, transport, isStateless } = resolved;
+		const hadIncomingSessionId = Boolean(
+			standardReq.headers.get("mcp-session-id"),
+		);
+		let shouldCleanupOnReturn = isStateless;
+
+		try {
+			const res = await requestContextStore.run(
+				{ jwtPayload: (request as any).jwtPayload },
+				() => transport.handleRequest(standardReq),
+			);
+
+			if (!isStateless && !hadIncomingSessionId && !transport.sessionId) {
+				shouldCleanupOnReturn = true;
+			}
+
+			reply.status(res.status);
+			res.headers.forEach((value: string, key: string) => {
+				reply.header(key, value);
+			});
+
+			setCorsHeaders(reply);
+			reply.header("X-Accel-Buffering", "no");
+
+			if (res.body) {
+				const contentType = res.headers.get("content-type");
+				if (res.status === 200 && contentType?.includes("text/event-stream")) {
+					reply.hijack();
+					reply.raw.writeHead(res.status, reply.getHeaders() as any);
+					reply.raw.write(": keep-alive\n\n");
+					const reader = res.body.getReader();
+					let disconnected = false;
+					const onClose = () => {
+						if (disconnected) return;
+						disconnected = true;
+						void reader.cancel().catch(() => {});
+						if (!reply.raw.writableEnded && !reply.raw.destroyed) {
+							reply.raw.end();
+						}
+					};
+					request.raw.once("close", onClose);
+					reply.raw.once("close", onClose);
+					try {
+						while (true) {
+							const { done, value } = await reader.read();
+							if (done || disconnected) break;
+							reply.raw.write(value);
+						}
+					} catch (err) {
+						logger.error("Error reading stream: {error}", { error: err });
+					} finally {
+						request.raw.removeListener("close", onClose);
+						reply.raw.removeListener("close", onClose);
+						reader.releaseLock();
+					}
+					if (!reply.raw.writableEnded && !reply.raw.destroyed) {
+						reply.raw.end();
+					}
+				} else {
+					const arrayBuffer = await res.arrayBuffer();
+					// Safe: This is an internal routing proxy forwarding binary payload/streams from the workspace pod, not executing user input as HTML.
+					// nosemgrep: javascript.express.security.audit.xss.direct-response-write.direct-response-write
+					reply.send(Buffer.from(arrayBuffer));
+				}
+			} else {
+				reply.send();
+			}
+		} finally {
+			if (shouldCleanupOnReturn) {
+				await transport.close().catch(() => {});
+				await server.close().catch(() => {});
+			}
 		}
 	};
 
 	api.route({
-		method: ["GET", "POST"],
+		method: ["GET", "POST", "DELETE"],
 		url: "/mcp",
 		...routeRateLimit,
 		preHandler: requireMcpAuth,
 		handler: mcpHandler,
 	});
 	api.route({
-		method: ["GET", "POST"],
+		method: ["GET", "POST", "DELETE"],
 		url: "/mcp/mcp",
 		...routeRateLimit,
 		preHandler: requireMcpAuth,
 		handler: mcpHandler,
 	});
 	api.route({
-		method: ["GET", "POST"],
+		method: ["GET", "POST", "DELETE"],
 		url: "/mcp/",
 		...routeRateLimit,
 		preHandler: requireMcpAuth,

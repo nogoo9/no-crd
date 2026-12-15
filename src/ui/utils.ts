@@ -1,3 +1,5 @@
+import type { Workspace } from "~/ui/types.js";
+
 const FORBIDDEN_PATH_SEGMENTS = new Set([
 	"__proto__",
 	"constructor",
@@ -119,7 +121,10 @@ export function isSafeRedirectUri(uri: string | null): boolean {
 			typeof window !== "undefined"
 				? window.location.origin
 				: "http://localhost";
+		if (!origin || origin === "null") return false;
 		const url = new URL(uri, origin);
+		if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+		if (url.origin === "null") return false;
 		return url.origin === origin;
 	} catch (_) {
 		return false;
@@ -145,12 +150,22 @@ function splitScopeValues(val: unknown): string[] {
 	return [];
 }
 
+export interface CheckTemplateAccessOptions {
+	rolesJsonPath?: string;
+	scopeJsonPath?: string;
+	authEnabled?: boolean;
+}
+
 export function checkTemplateAccess(
 	tmpl: any,
 	activeToken: string,
 	isAdmin: boolean,
-	configOverride?: { rolesJsonPath?: string; scopeJsonPath?: string },
+	configOverride?: CheckTemplateAccessOptions,
 ): { isAllowed: boolean; reason?: string } {
+	const runtimeCfg = getRuntimeOAuthConfig();
+	const authEnabled =
+		configOverride?.authEnabled ?? runtimeCfg.authEnabled ?? true;
+	if (authEnabled === false) return { isAllowed: true };
 	if (isAdmin) return { isAllowed: true };
 	const allowedRoles: string[] = tmpl.allowedRoles || [];
 	const allowedScopes: string[] = tmpl.allowedScopes || [];
@@ -159,11 +174,15 @@ export function checkTemplateAccess(
 	}
 
 	const payload = activeToken ? decodeJwt(activeToken) : null;
-	const cfg = configOverride ?? getRuntimeOAuthConfig();
+	const rolesConfigPath =
+		configOverride?.rolesJsonPath ||
+		runtimeCfg.rolesJsonPath ||
+		"$.realm_access.roles";
+	const scopeConfigPath =
+		configOverride?.scopeJsonPath || runtimeCfg.scopeJsonPath || "$.scope";
 
 	let userRoles: string[] = [];
 	if (payload) {
-		const rolesConfigPath = cfg.rolesJsonPath || "$.realm_access.roles";
 		userRoles = splitRoleValues(getValueByJsonPath(payload, rolesConfigPath));
 		if (rolesConfigPath === "$.realm_access.roles" && userRoles.length === 0) {
 			userRoles = splitRoleValues(payload.roles);
@@ -172,11 +191,18 @@ export function checkTemplateAccess(
 
 	let userScopes: string[] = [];
 	if (payload) {
-		const scopeConfigPath = cfg.scopeJsonPath || "$.scope";
 		userScopes = splitScopeValues(getValueByJsonPath(payload, scopeConfigPath));
 		if (scopeConfigPath === "$.scope" && userScopes.length === 0) {
 			userScopes = splitScopeValues(payload.scp);
 		}
+	}
+
+	if (
+		userRoles.includes("admin") ||
+		userRoles.includes("nogoo9-admin") ||
+		userScopes.includes("nogoo9:admin")
+	) {
+		return { isAllowed: true };
 	}
 
 	if (allowedRoles.length > 0) {
@@ -190,7 +216,24 @@ export function checkTemplateAccess(
 	}
 
 	if (allowedScopes.length > 0) {
-		const hasScope = allowedScopes.some((s) => userScopes.includes(s));
+		const hasScope = allowedScopes.some((s) => {
+			if (userScopes.includes(s)) return true;
+			if (
+				s === "nogoo9:read" &&
+				(userScopes.includes("nogoo9:write") ||
+					userScopes.includes("nogoo9:admin"))
+			) {
+				return true;
+			}
+			if (
+				s === "mcp:read" &&
+				(userScopes.includes("mcp:write") ||
+					userScopes.includes("nogoo9:admin"))
+			) {
+				return true;
+			}
+			return false;
+		});
 		if (!hasScope) {
 			return {
 				isAllowed: false,
@@ -231,8 +274,11 @@ export function jsonToYaml(val: any, indent = 0): string {
 				return `|\n${linesStr}\n`;
 			}
 			if (
-				/^[0-9]+$/.test(val) ||
-				/^(true|false|null)$/i.test(val) ||
+				val === "" ||
+				/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(val) ||
+				/^(?:true|false|null|yes|no|on|off|y|n|~)$/i.test(val) ||
+				/^\s|\s$/.test(val) ||
+				/^[-?:,[\]{}#&*!|>'"%@`]/.test(val) ||
 				/[:#{}[\]&*?|<>=!%@`"\\]/.test(val)
 			) {
 				return `"${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"\n`;
@@ -309,4 +355,102 @@ export function applyThemeStyles(
 		root.style.setProperty("--accent-press", accent);
 		root.style.setProperty("--accent-soft", "rgba(0, 0, 0, 0.05)");
 	}
+}
+
+export function normalizeRoutePath(subPath: string): string {
+	if (!subPath) return "/";
+	return subPath.startsWith("/") ? subPath : `/${subPath}`;
+}
+
+export function buildWorkspaceRouteUrl(
+	basePath: string,
+	workspaceId: string,
+	subPath = "/",
+): string {
+	return `${basePath}/route/${workspaceId}${normalizeRoutePath(subPath)}`;
+}
+
+export function appendQueryParam(
+	rawUrl: string,
+	key: string,
+	value: string,
+): string {
+	const isAbsolute = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(rawUrl);
+	try {
+		const parsed = new URL(rawUrl, "http://placeholder.local");
+		parsed.searchParams.set(key, value);
+		if (isAbsolute) {
+			return parsed.toString();
+		}
+		return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+	} catch {
+		const hashIdx = rawUrl.indexOf("#");
+		const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+		const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : "";
+		const sep = base.includes("?") ? "&" : "?";
+		return `${base}${sep}${encodeURIComponent(key)}=${encodeURIComponent(value)}${hash}`;
+	}
+}
+
+export function isNoAuthWorkspace(
+	ws?: Pick<Workspace, "annotations"> | null,
+): boolean {
+	const mode = ws?.annotations?.["nogoo9/workspace-auth-mode"] || "";
+	return mode
+		.split(",")
+		.map((m) => m.trim().toLowerCase())
+		.includes("no-auth");
+}
+
+export function getWorkspaceIframeSandbox(
+	ws: Pick<Workspace, "annotations"> | null | undefined,
+	options?: { isPreviewModal?: boolean; previewType?: string },
+): string {
+	if (options?.isPreviewModal) {
+		if (options.previewType?.trim().toLowerCase() === "markdown") {
+			return "";
+		}
+		return "allow-scripts";
+	}
+	if (isNoAuthWorkspace(ws)) {
+		return "allow-scripts allow-forms allow-popups";
+	}
+	return "allow-scripts allow-same-origin allow-forms allow-popups";
+}
+
+export function parseRefreshIntervalMs(
+	raw: string | undefined,
+	defaultMs = 30000,
+): number | null {
+	if (!raw) return defaultMs;
+	const s = raw.trim().toLowerCase();
+	if (!s) return defaultMs;
+	if (s === "init" || s === "none" || s === "0") return null;
+
+	let ms: number;
+	if (s.endsWith("ms")) {
+		ms = Number.parseFloat(s.slice(0, -2));
+	} else if (s.endsWith("s")) {
+		ms = Number.parseFloat(s.slice(0, -1)) * 1000;
+	} else if (s.endsWith("m")) {
+		ms = Number.parseFloat(s.slice(0, -1)) * 60 * 1000;
+	} else if (s.endsWith("h")) {
+		ms = Number.parseFloat(s.slice(0, -1)) * 3600 * 1000;
+	} else {
+		ms = Number.parseFloat(s) * 1000;
+	}
+
+	if (!Number.isFinite(ms) || ms <= 0) {
+		return defaultMs;
+	}
+	return Math.round(ms);
+}
+
+export function extractToolError(res: any, fallbackMsg: string): string {
+	return (
+		res?.error ||
+		res?.message ||
+		(Array.isArray(res?.content) ? res.content[0]?.text : undefined) ||
+		fallbackMsg
+	);
 }

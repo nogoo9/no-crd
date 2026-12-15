@@ -1,11 +1,24 @@
-import { unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { $ } from "bun";
+
+function assertCliSuccess(label: string, output: string): void {
+	if (
+		/"isError"\s*:\s*true/.test(output) ||
+		/\bisError\s*:\s*true\b/.test(output)
+	) {
+		throw new Error(`${label} returned an error response:\n${output}`);
+	}
+}
 
 async function main() {
 	process.env.MCP_NO_DAEMON = "1";
 	const workspaceRoot = process.cwd();
 	const configPath = join(workspaceRoot, "mcp_servers.json");
+	const hadOriginalConfig = existsSync(configPath);
+	const originalConfig = hadOriginalConfig
+		? readFileSync(configPath, "utf-8")
+		: null;
 
 	console.log("Cleaning up any existing test resources...");
 	try {
@@ -74,6 +87,7 @@ async function main() {
 		const createOut =
 			await $`bunx github:nogoo9/mcp-cli call nogoo9 create_template ${JSON.stringify(createTemplateArgs)}`.text();
 		console.log("Create template response:\n", createOut);
+		assertCliSuccess("create_template", createOut);
 
 		console.log(`\n[3/5] Spawning workspace ${workspaceId} via mcp-cli...`);
 		const spawnArgs = {
@@ -88,6 +102,7 @@ async function main() {
 		const spawnOut =
 			await $`bunx github:nogoo9/mcp-cli call nogoo9 spawn_workspace ${JSON.stringify(spawnArgs)}`.text();
 		console.log("Spawn response:\n", spawnOut);
+		assertCliSuccess("spawn_workspace", spawnOut);
 
 		console.log("\n[4/5] Waiting for pod to become ready & verifying...");
 		await new Promise((r) => setTimeout(r, 2000));
@@ -115,6 +130,7 @@ async function main() {
 		const stopOut =
 			await $`bunx github:nogoo9/mcp-cli call nogoo9 stop_workspace ${JSON.stringify(stopArgs)}`.text();
 		console.log("Stop response:\n", stopOut);
+		assertCliSuccess("stop_workspace", stopOut);
 
 		console.log("Waiting for pod deletion...");
 		await $`kubectl wait --for=delete pod/${podName} -n nogoo9 --timeout=120s`;
@@ -126,6 +142,9 @@ async function main() {
 	} finally {
 		console.log("\nCleaning up...");
 		try {
+			await $`bunx github:nogoo9/mcp-cli call nogoo9 stop_workspace ${JSON.stringify({ id: workspaceId, namespace: "nogoo9" })}`;
+		} catch {}
+		try {
 			const deleteTemplateArgs = {
 				name: templateName,
 				namespace: "nogoo9",
@@ -133,8 +152,13 @@ async function main() {
 			await $`bunx github:nogoo9/mcp-cli call nogoo9 delete_template ${JSON.stringify(deleteTemplateArgs)}`;
 		} catch {}
 		try {
-			unlinkSync(configPath);
-			console.log("Temporary config file deleted.");
+			if (hadOriginalConfig && originalConfig !== null) {
+				writeFileSync(configPath, originalConfig, "utf-8");
+				console.log("Restored original mcp_servers.json.");
+			} else {
+				unlinkSync(configPath);
+				console.log("Temporary config file deleted.");
+			}
 		} catch {}
 	}
 }

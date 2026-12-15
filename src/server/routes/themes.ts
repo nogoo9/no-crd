@@ -7,6 +7,7 @@ import {
 	scanThemeDir,
 	setCorsHeaders,
 	themeDisplayName,
+	VALID_THEME_ID_REGEX,
 } from "~/server/helpers.js";
 import type { RouteDeps } from "./index.js";
 
@@ -22,6 +23,7 @@ export function registerThemesRoutes(
 			const themes: Array<{ id: string; name: string }> = [
 				{ id: "default", name: "Claude" },
 			];
+			const seenIds = new Set<string>(["default"]);
 
 			// Source 1: ConfigMap (highest priority)
 			const themesConfigMap = config.ui.themesConfigMap;
@@ -35,19 +37,26 @@ export function registerThemesRoutes(
 					});
 					const data = cm.data || {};
 					for (const [file, content] of Object.entries(data)) {
-						if (file.endsWith(".css")) {
-							const id = file.slice(0, -4);
-							themes.push({
+						if (!file.endsWith(".css")) continue;
+						const id = file.slice(0, -4);
+						if (!VALID_THEME_ID_REGEX.test(id)) continue;
+						if (seenIds.has(id)) continue;
+						seenIds.add(id);
+						themes.push({
+							id,
+							name: themeDisplayName(
 								id,
-								name: themeDisplayName(id, content as string | undefined),
-							});
-						}
+								typeof content === "string" ? content : undefined,
+							),
+						});
 					}
-					return themes;
-				} catch (_) {}
+				} catch (cmErr) {
+					logger.warn(
+						"Failed to read themes ConfigMap '{name}' in namespace '{ns}': {error}",
+						{ name: themesConfigMap, ns: config.k8s.namespace, error: cmErr },
+					);
+				}
 			}
-
-			const seenIds = new Set(themes.map((t) => t.id));
 
 			// Source 2: Custom themes directory
 			const themesDir = config.ui.themesDir;
@@ -78,14 +87,9 @@ export function registerThemesRoutes(
 		const { themeId } = request.params as { themeId: string };
 		const id = themeId.endsWith(".css") ? themeId.slice(0, -4) : themeId;
 
-		if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+		if (!VALID_THEME_ID_REGEX.test(id)) {
 			reply.status(400);
 			return reply.send("Invalid theme ID");
-		}
-
-		if (id === "default") {
-			reply.type("text/css; charset=utf-8");
-			return reply.send("");
 		}
 
 		try {
@@ -105,7 +109,12 @@ export function registerThemesRoutes(
 						reply.type("text/css; charset=utf-8");
 						return reply.send(content);
 					}
-				} catch (_) {}
+				} catch (cmErr) {
+					logger.warn(
+						"Failed to read themes ConfigMap '{name}' in namespace '{ns}': {error}",
+						{ name: themesConfigMap, ns: config.k8s.namespace, error: cmErr },
+					);
+				}
 			}
 
 			// Source 2: Custom themes directory
@@ -123,6 +132,11 @@ export function registerThemesRoutes(
 					reply.type("text/css; charset=utf-8");
 					return reply.send(builtinContent);
 				}
+			}
+
+			if (id === "default") {
+				reply.type("text/css; charset=utf-8");
+				return reply.send("");
 			}
 
 			reply.status(404);

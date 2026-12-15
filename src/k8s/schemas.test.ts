@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	assertSafeNonAdminPodSpec,
 	Container,
 	EnvFromSource,
 	EnvVar,
@@ -158,5 +159,109 @@ describe("PodSpecSchema Schema", () => {
 			activeDeadlineSeconds: 0,
 		});
 		expect(result.success).toBe(false);
+	});
+
+	test("validates containerPort and hostPort range 1..65535", () => {
+		expect(
+			Container.safeParse({
+				name: "app",
+				image: "nginx",
+				ports: [{ containerPort: 1 }, { containerPort: 65535, hostPort: 8080 }],
+			}).success,
+		).toBe(true);
+
+		for (const badPort of [0, -1, 65536]) {
+			expect(
+				Container.safeParse({
+					name: "app",
+					image: "nginx",
+					ports: [{ containerPort: badPort }],
+				}).success,
+			).toBe(false);
+			expect(
+				Container.safeParse({
+					name: "app",
+					image: "nginx",
+					ports: [{ containerPort: 80, hostPort: badPort }],
+				}).success,
+			).toBe(false);
+		}
+	});
+});
+
+describe("assertSafeNonAdminPodSpec", () => {
+	test("allows safe non-privileged pod specs", () => {
+		expect(() =>
+			assertSafeNonAdminPodSpec({
+				containers: [
+					{
+						name: "app",
+						image: "node:20",
+						securityContext: { privileged: false, runAsNonRoot: true },
+					},
+				],
+				hostNetwork: false,
+				automountServiceAccountToken: false,
+				volumes: [{ name: "work", emptyDir: {} }],
+			}),
+		).not.toThrow();
+	});
+
+	test("rejects dangerous host/privilege fields for non-admin callers", () => {
+		const base = { containers: [{ name: "app", image: "node:20" }] };
+
+		expect(() =>
+			assertSafeNonAdminPodSpec({ ...base, hostNetwork: true }),
+		).toThrow(/hostNetwork/);
+		expect(() => assertSafeNonAdminPodSpec({ ...base, hostPID: true })).toThrow(
+			/hostPID/,
+		);
+		expect(() => assertSafeNonAdminPodSpec({ ...base, hostIPC: true })).toThrow(
+			/hostIPC/,
+		);
+		expect(() =>
+			assertSafeNonAdminPodSpec({
+				...base,
+				serviceAccountName: "cluster-admin",
+			}),
+		).toThrow(/serviceAccountName/);
+		expect(() =>
+			assertSafeNonAdminPodSpec({
+				...base,
+				automountServiceAccountToken: true,
+			}),
+		).toThrow(/automountServiceAccountToken/);
+		expect(() =>
+			assertSafeNonAdminPodSpec({ ...base, nodeName: "control-plane" }),
+		).toThrow(/nodeName/);
+		expect(() =>
+			assertSafeNonAdminPodSpec({
+				containers: [
+					{
+						name: "priv",
+						image: "alpine",
+						securityContext: { privileged: true },
+					},
+				],
+			}),
+		).toThrow(/privileged container "priv"/);
+		expect(() =>
+			assertSafeNonAdminPodSpec({
+				...base,
+				initContainers: [
+					{
+						name: "init-priv",
+						image: "alpine",
+						securityContext: { privileged: true },
+					},
+				],
+			}),
+		).toThrow(/privileged container "init-priv"/);
+		expect(() =>
+			assertSafeNonAdminPodSpec({
+				...base,
+				volumes: [{ name: "host-root", hostPath: { path: "/" } }],
+			}),
+		).toThrow(/hostPath volume "host-root"/);
 	});
 });

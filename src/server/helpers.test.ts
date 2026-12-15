@@ -37,6 +37,15 @@ describe("Server Helpers", () => {
 
 			process.env.BASE_URL = "deep/nested/path";
 			expect(getBasePrefix()).toBe("/deep/nested/path");
+
+			process.env.BASE_URL = "/";
+			expect(getBasePrefix()).toBe("");
+
+			process.env.BASE_URL = "///";
+			expect(getBasePrefix()).toBe("");
+
+			process.env.BASE_URL = "/nocr///";
+			expect(getBasePrefix()).toBe("/nocr");
 		});
 	});
 
@@ -137,7 +146,7 @@ describe("Server Helpers", () => {
 			const headers = getCorsHeaders();
 			expect(headers["Access-Control-Allow-Origin"]).toBe("*");
 			expect(headers["Access-Control-Allow-Methods"]).toBe(
-				"GET, POST, OPTIONS",
+				"GET, POST, PUT, PATCH, DELETE, OPTIONS",
 			);
 			expect(headers["Access-Control-Allow-Credentials"]).toBeUndefined();
 		});

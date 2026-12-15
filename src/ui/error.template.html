@@ -130,7 +130,9 @@
         const customStyleTag = document.getElementById("custom-theme-style");
         if (customStyleTag) {
           const basePath = window.__NOCR_BASE_URL__ || "";
-          fetch(`${basePath}/api/themes/${savedCustomTheme}.css`)
+          const encodedTheme = encodeURIComponent(savedCustomTheme);
+          fetch(`${basePath}/api/themes/${encodedTheme}.css`)
+            .then(res => (res.ok ? res : fetch(`${basePath}/api/v1/themes/${encodedTheme}.css`)))
             .then(res => {
               if (res.ok) return res.text();
               throw new Error("Theme load failed");

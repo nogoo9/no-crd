@@ -1,509 +1,499 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import http from "node:http";
+import { ANNOTATION_KEYS } from "~/config/index.js";
+import { clearPermissionCache } from "~/k8s/index.js";
+import {
+	createMcpTestHarness,
+	type McpTestHarness,
+} from "~/test-utils/index.js";
 
-// Capture registered tools in a Map to avoid bracket notation lint issues
-const registeredTools = new Map<string, (...args: any[]) => any>();
-
-import * as extApps from "@modelcontextprotocol/ext-apps/server";
-import { requestContextStore } from "~/k8s/index.js";
-
-// Mock K8s dependencies
-const coreApi = {
-	listNamespacedPod: async () => ({ items: [] }),
-	readNamespacedPod: async () => ({ metadata: {} }),
-	deleteNamespacedPod: async () => ({}),
-	patchNamespacedPod: async () => ({ metadata: {} }),
-	readNamespacedPodLog: async () => "mock-logs",
-};
-const kc = {
-	getCurrentCluster: () => null,
-};
-const k8sContext = {
-	coreApi,
-	kc,
-} as any;
-
-// Import target under test (needs mock to be registered first)
-import { registerPodTools } from "./pods/index.js";
+const ENV_KEYS = [
+	"AUTH_ENABLED",
+	"AUTH_ADMIN_ROLE",
+	"AUTH_ADMIN_USERS",
+	"AUTH_REQUIRED_READ_ROLE",
+	"AUTH_REQUIRED_WRITE_ROLE",
+	"AUTH_REQUIRED_READ_SCOPE",
+	"AUTH_REQUIRED_WRITE_SCOPE",
+	"AUTH_REQUIRED_ADMIN_SCOPE",
+	"DISABLE_PERMISSION_CHECKS",
+	"MANAGED_ONLY",
+	"REGISTRY_URL",
+	"MODE",
+	"NAMESPACE",
+];
 
 describe("Pods MCP Tools", () => {
-	let registerSpy: any;
+	const savedEnv: Record<string, string | undefined> = {};
+	let harness: McpTestHarness | null = null;
+	let registryServer: http.Server | null = null;
+
+	const adminJwt = {
+		sub: "admin-user",
+		scope: "nogoo9:admin nogoo9:write nogoo9:read",
+		realm_access: { roles: ["nogoo9-admin"] },
+	};
+	const devAliceJwt = {
+		sub: "alice",
+		scope: "nogoo9:write nogoo9:read",
+		realm_access: { roles: ["developer"] },
+	};
+	const viewerWithWriteScopeJwt = {
+		sub: "reader-writer",
+		scope: "nogoo9:write nogoo9:read",
+		realm_access: { roles: ["viewer"] },
+	};
+	const viewerReadOnlyJwt = {
+		sub: "reader-only",
+		scope: "nogoo9:read",
+		realm_access: { roles: ["viewer"] },
+	};
 
 	beforeEach(() => {
-		registeredTools.clear();
-		registerSpy = spyOn(extApps, "registerAppTool").mockImplementation(
-			(_server: any, name: string, _schema: any, handler: any) => {
-				registeredTools.set(name, handler);
-				return {} as any;
+		for (const k of ENV_KEYS) {
+			savedEnv[k] = process.env[k];
+		}
+		clearPermissionCache();
+		process.env.AUTH_ENABLED = "false";
+		process.env.MANAGED_ONLY = "true";
+		process.env.DISABLE_PERMISSION_CHECKS = "true";
+		process.env.AUTH_ADMIN_ROLE = "nogoo9-admin";
+		process.env.AUTH_REQUIRED_READ_ROLE = "viewer";
+		process.env.AUTH_REQUIRED_WRITE_ROLE = "developer";
+		process.env.AUTH_REQUIRED_READ_SCOPE = "nogoo9:read";
+		process.env.AUTH_REQUIRED_WRITE_SCOPE = "nogoo9:write";
+		process.env.AUTH_REQUIRED_ADMIN_SCOPE = "nogoo9:admin";
+		delete process.env.AUTH_ADMIN_USERS;
+		delete process.env.REGISTRY_URL;
+		delete process.env.MODE;
+		delete process.env.NAMESPACE;
+	});
+
+	afterEach(async () => {
+		if (harness) {
+			await harness.close();
+			harness = null;
+		}
+		if (registryServer) {
+			await new Promise<void>((resolve) =>
+				registryServer!.close(() => resolve()),
+			);
+			registryServer = null;
+		}
+		for (const k of ENV_KEYS) {
+			if (savedEnv[k] === undefined) {
+				delete process.env[k];
+			} else {
+				process.env[k] = savedEnv[k];
+			}
+		}
+		clearPermissionCache();
+	});
+
+	test("registers all pod tools via McpServer", async () => {
+		harness = await createMcpTestHarness();
+		const { tools } = await harness.listToolsAs();
+		const names = tools.map((t) => t.name);
+		expect(names).toContain("list_pods");
+		expect(names).toContain("get_pod");
+		expect(names).toContain("create_pod");
+		expect(names).toContain("delete_pod");
+		expect(names).toContain("patch_pod");
+		expect(names).toContain("get_pod_logs");
+		expect(names).toContain("list_namespaces");
+		expect(names).toContain("list_registry_images");
+	});
+
+	test("list_pods computes unmanagedCount accurately without counting other users' managed pods", async () => {
+		process.env.AUTH_ENABLED = "true";
+		process.env.MANAGED_ONLY = "true";
+
+		harness = await createMcpTestHarness({
+			pods: [
+				{
+					metadata: {
+						name: "alice-managed",
+						namespace: "nogoo9",
+						labels: {
+							[ANNOTATION_KEYS.MANAGED_BY]: "nogoo9-spawner",
+							[ANNOTATION_KEYS.USER_SUB]: "alice",
+						},
+					},
+					spec: { containers: [{ name: "main", image: "node:20" }] },
+				},
+				{
+					metadata: {
+						name: "bob-managed",
+						namespace: "nogoo9",
+						labels: {
+							[ANNOTATION_KEYS.MANAGED_BY]: "nogoo9-spawner",
+							[ANNOTATION_KEYS.USER_SUB]: "bob",
+						},
+					},
+					spec: { containers: [{ name: "main", image: "node:20" }] },
+				},
+				{
+					metadata: {
+						name: "unmanaged-system-pod",
+						namespace: "nogoo9",
+						labels: { app: "coredns" },
+					},
+					spec: { containers: [{ name: "dns", image: "coredns:latest" }] },
+				},
+			],
+		});
+
+		const aliceRes = await harness.callToolAs(devAliceJwt, "list_pods", {
+			namespace: "nogoo9",
+		});
+		expect(aliceRes.isError).toBeUndefined();
+		const alicePods = aliceRes.structuredContent?.pods as Array<{
+			name: string;
+		}>;
+		expect(alicePods.map((p) => p.name)).toEqual(["alice-managed"]);
+		// Only unmanaged-system-pod is unmanaged (NOT bob-managed!)
+		expect(aliceRes.structuredContent?.unmanagedCount).toBe(1);
+
+		const adminRes = await harness.callToolAs(adminJwt, "list_pods", {
+			namespace: "nogoo9",
+		});
+		const adminPods = adminRes.structuredContent?.pods as Array<{
+			name: string;
+		}>;
+		expect(adminPods.map((p) => p.name).sort()).toEqual([
+			"alice-managed",
+			"bob-managed",
+		]);
+		expect(adminRes.structuredContent?.unmanagedCount).toBe(1);
+	});
+
+	test("managed-only access blocks unmanaged pods even for admin, and allows when MANAGED_ONLY=false", async () => {
+		process.env.AUTH_ENABLED = "true";
+		process.env.MANAGED_ONLY = "true";
+
+		harness = await createMcpTestHarness({
+			pods: [
+				{
+					metadata: {
+						name: "unmanaged-pod",
+						namespace: "nogoo9",
+						labels: { [ANNOTATION_KEYS.USER_SUB]: "admin-user" },
+					},
+					spec: { containers: [{ name: "c", image: "alpine" }] },
+				},
+			],
+		});
+
+		const getBlocked = await harness.callToolAs(adminJwt, "get_pod", {
+			name: "unmanaged-pod",
+		});
+		expect(getBlocked.isError).toBe(true);
+		expect(getBlocked.text).toContain("not found or access denied");
+
+		const delBlocked = await harness.callToolAs(adminJwt, "delete_pod", {
+			name: "unmanaged-pod",
+		});
+		expect(delBlocked.isError).toBe(true);
+		expect(delBlocked.text).toContain("not found or access denied");
+		expect(harness.fake.getPod("unmanaged-pod", "nogoo9")).toBeDefined();
+
+		process.env.MANAGED_ONLY = "false";
+		const getAllowed = await harness.callToolAs(adminJwt, "get_pod", {
+			name: "unmanaged-pod",
+		});
+		expect(getAllowed.isError).toBeUndefined();
+	});
+
+	test("enforces per-user isolation and strict admin scope checks across get_pod, delete_pod, patch_pod, get_pod_logs", async () => {
+		process.env.AUTH_ENABLED = "true";
+
+		harness = await createMcpTestHarness({
+			pods: [
+				{
+					metadata: {
+						name: "bob-pod",
+						namespace: "nogoo9",
+						labels: {
+							[ANNOTATION_KEYS.MANAGED_BY]: "nogoo9-spawner",
+							[ANNOTATION_KEYS.USER_SUB]: "bob",
+						},
+					},
+					spec: { containers: [{ name: "agent", image: "node:20" }] },
+				},
+			],
+		});
+		harness.fake.setPodLog("bob-pod", "secret-bob-log", {
+			namespace: "nogoo9",
+			container: "agent",
+		});
+
+		const adminMissingScope = {
+			sub: "admin-user",
+			scope: "nogoo9:write nogoo9:read",
+			realm_access: { roles: ["nogoo9-admin"] },
+		};
+
+		// Non-admin & admin-missing-scope cannot access bob's pod
+		for (const jwt of [devAliceJwt, adminMissingScope]) {
+			const g = await harness.callToolAs(jwt, "get_pod", { name: "bob-pod" });
+			expect(g.isError).toBe(true);
+			const l = await harness.callToolAs(jwt, "get_pod_logs", {
+				name: "bob-pod",
+			});
+			expect(l.isError).toBe(true);
+			const p = await harness.callToolAs(jwt, "patch_pod", {
+				name: "bob-pod",
+				patch: { metadata: { annotations: { note: "x" } } },
+			});
+			expect(p.isError).toBe(true);
+			const d = await harness.callToolAs(jwt, "delete_pod", {
+				name: "bob-pod",
+			});
+			expect(d.isError).toBe(true);
+		}
+		expect(harness.fake.getPod("bob-pod", "nogoo9")).toBeDefined();
+
+		// Real admin can read logs, patch, and delete bob's managed pod
+		const logs = await harness.callToolAs(adminJwt, "get_pod_logs", {
+			name: "bob-pod",
+		});
+		expect(logs.isError).toBeUndefined();
+		expect(logs.structuredContent?.logs).toBe("secret-bob-log");
+
+		const del = await harness.callToolAs(adminJwt, "delete_pod", {
+			name: "bob-pod",
+		});
+		expect(del.isError).toBeUndefined();
+		expect(harness.fake.getPod("bob-pod", "nogoo9")).toBeUndefined();
+	});
+
+	test("ADR-020: viewer role with nogoo9:write scope can manage own pods via create_pod, patch_pod, delete_pod", async () => {
+		process.env.AUTH_ENABLED = "true";
+		harness = await createMcpTestHarness();
+
+		// Reader without nogoo9:write scope is blocked
+		const blockedCreate = await harness.callToolAs(
+			viewerReadOnlyJwt,
+			"create_pod",
+			{
+				name: "reader-pod",
+				containers: [{ name: "main", image: "alpine" }],
 			},
 		);
-		// Register pod tools
-		registerPodTools({} as any, k8sContext, [
-			"list_pods",
-			"get_pod",
+		expect(blockedCreate.isError).toBe(true);
+		expect(blockedCreate.text).toContain("Forbidden");
+
+		// Reader WITH viewer role + nogoo9:write scope succeeds
+		const created = await harness.callToolAs(
+			viewerWithWriteScopeJwt,
 			"create_pod",
-			"delete_pod",
+			{
+				name: "reader-pod",
+				containers: [{ name: "main", image: "alpine" }],
+			},
+		);
+		expect(created.isError).toBeUndefined();
+		expect(
+			harness.fake.getPod("reader-pod", "nogoo9")?.metadata?.labels?.[
+				ANNOTATION_KEYS.USER_SUB
+			],
+		).toBe("reader-writer");
+
+		const patched = await harness.callToolAs(
+			viewerWithWriteScopeJwt,
 			"patch_pod",
-			"get_pod_logs",
-		]);
-		process.env.AUTH_ENABLED = "false";
-		process.env.MANAGED_ONLY = "false";
-		process.env.AUTH_ADMIN_ROLE = "nogoo9-admin";
-		process.env.AUTH_REQUIRED_READ_ROLE = "";
-		process.env.AUTH_REQUIRED_WRITE_ROLE = "";
-		process.env.AUTH_REQUIRED_READ_SCOPE = "";
-		process.env.AUTH_REQUIRED_WRITE_SCOPE = "";
-		delete process.env.AUTH_SUB_JSONPATH;
-		delete process.env.AUTH_ADMIN_JSONPATH;
-		delete process.env.AUTH_SCOPE_JSONPATH;
-	});
-
-	afterEach(() => {
-		registerSpy.mockRestore();
-		spyOn(coreApi, "listNamespacedPod").mockRestore();
-		spyOn(coreApi, "readNamespacedPod").mockRestore();
-		spyOn(coreApi, "deleteNamespacedPod").mockRestore();
-		spyOn(coreApi, "patchNamespacedPod").mockRestore();
-		spyOn(coreApi, "readNamespacedPodLog").mockRestore();
-		delete process.env.MANAGED_ONLY;
-		delete process.env.AUTH_ADMIN_ROLE;
-		delete process.env.AUTH_REQUIRED_READ_ROLE;
-		delete process.env.AUTH_REQUIRED_WRITE_ROLE;
-		delete process.env.AUTH_REQUIRED_READ_SCOPE;
-		delete process.env.AUTH_REQUIRED_WRITE_SCOPE;
-	});
-
-	test("registers all pod tools", () => {
-		expect(registeredTools.has("list_pods")).toBe(true);
-		expect(registeredTools.has("get_pod")).toBe(true);
-		expect(registeredTools.has("create_pod")).toBe(true);
-		expect(registeredTools.has("delete_pod")).toBe(true);
-		expect(registeredTools.has("patch_pod")).toBe(true);
-		expect(registeredTools.has("get_pod_logs")).toBe(true);
-	});
-
-	describe("list_pods", () => {
-		test("lists all pods normally when auth is disabled", async () => {
-			const listSpy = spyOn(coreApi, "listNamespacedPod").mockResolvedValue({
-				items: [],
-			} as any);
-
-			const handler = registeredTools.get("list_pods")!;
-			await handler({ namespace: "default" });
-
-			expect(listSpy).toHaveBeenCalledTimes(1);
-			const firstCall = listSpy.mock.calls[0] as any;
-			expect(firstCall[0].labelSelector).toBeUndefined();
-		});
-
-		test("appends user sub filter when auth is enabled and user is not admin", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const listSpy = spyOn(coreApi, "listNamespacedPod").mockResolvedValue({
-				items: [],
-			} as any);
-
-			const handler = registeredTools.get("list_pods")!;
-			await requestContextStore.run({ jwtPayload: { sub: "user-abc" } }, () =>
-				handler({ namespace: "nogoo9" }),
-			);
-
-			expect(listSpy).toHaveBeenCalledTimes(1);
-			const firstCall = listSpy.mock.calls[0] as any;
-			expect(firstCall[0].labelSelector).toBe("nogoo9/user-sub=user-abc");
-		});
-
-		test("does not append user sub filter when user is admin", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const listSpy = spyOn(coreApi, "listNamespacedPod").mockResolvedValue({
-				items: [],
-			} as any);
-
-			const handler = registeredTools.get("list_pods")!;
-			await requestContextStore.run(
-				{
-					jwtPayload: {
-						sub: "admin-user",
-						scope: "nogoo9:admin",
-						realm_access: { roles: ["nogoo9-admin"] },
-					},
-				},
-				() => handler({ namespace: "nogoo9" }),
-			);
-
-			expect(listSpy).toHaveBeenCalledTimes(1);
-			const firstCall = listSpy.mock.calls[0] as any;
-			expect(firstCall[0].labelSelector).toBeUndefined();
-		});
-
-		test("appends user sub filter when admin but admin scope is missing", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const listSpy = spyOn(coreApi, "listNamespacedPod").mockResolvedValue({
-				items: [],
-			} as any);
-
-			const handler = registeredTools.get("list_pods")!;
-			await requestContextStore.run(
-				{
-					jwtPayload: {
-						sub: "admin-user",
-						scope: "nogoo9:read",
-						realm_access: { roles: ["nogoo9-admin"] },
-					},
-				},
-				() => handler({ namespace: "nogoo9" }),
-			);
-
-			expect(listSpy).toHaveBeenCalledTimes(1);
-			const firstCall = listSpy.mock.calls[0] as any;
-			expect(firstCall[0].labelSelector).toBe("nogoo9/user-sub=admin-user");
-		});
-	});
-
-	describe("get_pod", () => {
-		test("allows reading any pod when auth is disabled", async () => {
-			const readSpy = spyOn(coreApi, "readNamespacedPod").mockResolvedValue({
-				metadata: { name: "pod-1", labels: { "nogoo9/user-sub": "someone" } },
-			} as any);
-
-			const handler = registeredTools.get("get_pod")!;
-			const result = await handler({ name: "pod-1" });
-
-			expect(readSpy).toHaveBeenCalledTimes(1);
-			expect(result.isError).toBeUndefined();
-		});
-
-		test("blocks reading other user's pod when auth is enabled", async () => {
-			process.env.AUTH_ENABLED = "true";
-			spyOn(coreApi, "readNamespacedPod").mockResolvedValue({
-				metadata: {
-					name: "pod-1",
-					labels: { "nogoo9/user-sub": "someone-else" },
-				},
-			} as any);
-
-			const handler = registeredTools.get("get_pod")!;
-			const result = await requestContextStore.run(
-				{ jwtPayload: { sub: "user-abc" } },
-				() => handler({ name: "pod-1" }),
-			);
-
-			expect(result.isError).toBe(true);
-			expect(result.message).toContain("Pod pod-1 not found or access denied");
-		});
-
-		test("allows reading other user's pod when admin", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const readSpy = spyOn(coreApi, "readNamespacedPod").mockResolvedValue({
-				metadata: {
-					name: "pod-1",
-					labels: { "nogoo9/user-sub": "someone-else" },
-				},
-			} as any);
-
-			const handler = registeredTools.get("get_pod")!;
-			const result = await requestContextStore.run(
-				{
-					jwtPayload: {
-						sub: "admin-user",
-						scope: "nogoo9:admin",
-						realm_access: { roles: ["nogoo9-admin"] },
-					},
-				},
-				() => handler({ name: "pod-1" }),
-			);
-
-			expect(readSpy).toHaveBeenCalledTimes(1);
-			expect(result.isError).toBeUndefined();
-		});
-
-		test("blocks reading other user's pod when admin but admin scope is missing", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const _readSpy = spyOn(coreApi, "readNamespacedPod").mockResolvedValue({
-				metadata: {
-					name: "pod-1",
-					labels: { "nogoo9/user-sub": "someone-else" },
-				},
-			} as any);
-
-			const handler = registeredTools.get("get_pod")!;
-			const result = await requestContextStore.run(
-				{
-					jwtPayload: {
-						sub: "admin-user",
-						scope: "nogoo9:read",
-						realm_access: { roles: ["nogoo9-admin"] },
-					},
-				},
-				() => handler({ name: "pod-1" }),
-			);
-
-			expect(result.isError).toBe(true);
-			expect(result.message).toContain("Pod pod-1 not found or access denied");
-		});
-	});
-
-	describe("delete_pod", () => {
-		test("allows deleting other user's pod when admin", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const readSpy = spyOn(coreApi, "readNamespacedPod").mockResolvedValue({
-				metadata: { name: "pod-1", labels: { "nogoo9/user-sub": "user-abc" } },
-			} as any);
-			const deleteSpy = spyOn(coreApi, "deleteNamespacedPod").mockResolvedValue(
-				{} as any,
-			);
-
-			const handler = registeredTools.get("delete_pod")!;
-			const result = await requestContextStore.run(
-				{
-					jwtPayload: {
-						sub: "admin-user",
-						scope: "nogoo9:admin",
-						realm_access: { roles: ["nogoo9-admin"] },
-					},
-				},
-				() => handler({ name: "pod-1" }),
-			);
-
-			expect(readSpy).toHaveBeenCalledTimes(0);
-			expect(deleteSpy).toHaveBeenCalledTimes(1);
-			expect(result.isError).toBeUndefined();
-		});
-
-		test("blocks deleting other user's pod when admin but admin scope is missing", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const _readSpy = spyOn(coreApi, "readNamespacedPod").mockResolvedValue({
-				metadata: { name: "pod-1", labels: { "nogoo9/user-sub": "user-abc" } },
-			} as any);
-			const deleteSpy = spyOn(coreApi, "deleteNamespacedPod");
-
-			const handler = registeredTools.get("delete_pod")!;
-			const result = await requestContextStore.run(
-				{
-					jwtPayload: {
-						sub: "admin-user",
-						scope: "nogoo9:write",
-						realm_access: { roles: ["nogoo9-admin"] },
-					},
-				},
-				() => handler({ name: "pod-1" }),
-			);
-
-			expect(deleteSpy).toHaveBeenCalledTimes(0);
-			expect(result.isError).toBe(true);
-			expect(result.message).toContain("Pod pod-1 not found or access denied");
-		});
-
-		test("admin always reads pod first when managed-only is enabled", async () => {
-			process.env.AUTH_ENABLED = "true";
-			process.env.MANAGED_ONLY = "true";
-			const readSpy = spyOn(coreApi, "readNamespacedPod").mockResolvedValue({
-				metadata: {
-					name: "pod-1",
-					labels: {
-						"nogoo9/user-sub": "user-abc",
-						"nogoo9/managed-by": "nogoo9-spawner",
-					},
-				},
-			} as any);
-			const deleteSpy = spyOn(coreApi, "deleteNamespacedPod").mockResolvedValue(
-				{} as any,
-			);
-
-			const handler = registeredTools.get("delete_pod")!;
-			const result = await requestContextStore.run(
-				{
-					jwtPayload: {
-						sub: "admin-user",
-						scope: "nogoo9:admin",
-						realm_access: { roles: ["nogoo9-admin"] },
-					},
-				},
-				() => handler({ name: "pod-1" }),
-			);
-
-			// Pod is fetched for managed-by check even though user is admin
-			expect(readSpy).toHaveBeenCalledTimes(1);
-			expect(deleteSpy).toHaveBeenCalledTimes(1);
-			expect(result.isError).toBeUndefined();
-		});
-
-		test("blocks deleting other user's pod when not admin", async () => {
-			process.env.AUTH_ENABLED = "true";
-			spyOn(coreApi, "readNamespacedPod").mockResolvedValue({
-				metadata: {
-					name: "pod-1",
-					labels: { "nogoo9/user-sub": "someone-else" },
-				},
-			} as any);
-			const deleteSpy = spyOn(coreApi, "deleteNamespacedPod");
-
-			const handler = registeredTools.get("delete_pod")!;
-			const result = await requestContextStore.run(
-				{ jwtPayload: { sub: "user-abc" } },
-				() => handler({ name: "pod-1" }),
-			);
-
-			expect(deleteSpy).toHaveBeenCalledTimes(0);
-			expect(result.isError).toBe(true);
-			expect(result.message).toContain("Pod pod-1 not found or access denied");
-		});
-	});
-
-	describe("scope checks", () => {
-		beforeEach(() => {
-			process.env.AUTH_ENABLED = "true";
-			process.env.AUTH_REQUIRED_READ_SCOPE = "mcp:read";
-			process.env.AUTH_REQUIRED_WRITE_SCOPE = "mcp:write";
-		});
-
-		afterEach(() => {
-			delete process.env.AUTH_REQUIRED_READ_SCOPE;
-			delete process.env.AUTH_REQUIRED_WRITE_SCOPE;
-		});
-
-		test("list_pods blocks if read scope is missing", async () => {
-			const handler = registeredTools.get("list_pods")!;
-			const result = await requestContextStore.run(
-				{ jwtPayload: { sub: "user-abc", scope: "openid profile" } },
-				() => handler({ namespace: "nogoo9" }),
-			);
-			expect(result.isError).toBe(true);
-			expect(result.message).toContain(
-				"Forbidden: Missing required scope: mcp:read",
-			);
-		});
-
-		test("list_pods allows if read scope is present", async () => {
-			spyOn(coreApi, "listNamespacedPod").mockResolvedValue({
-				items: [],
-			} as any);
-
-			const handler = registeredTools.get("list_pods")!;
-			const result = await requestContextStore.run(
-				{ jwtPayload: { sub: "user-abc", scope: "openid mcp:read" } },
-				() => handler({ namespace: "nogoo9" }),
-			);
-			expect(result.isError).toBeUndefined();
-		});
-
-		test("create_pod blocks if write scope is missing", async () => {
-			const handler = registeredTools.get("create_pod")!;
-			const result = await requestContextStore.run(
-				{ jwtPayload: { sub: "user-abc", scope: "openid mcp:read" } },
-				() =>
-					handler({
-						name: "my-pod",
-						namespace: "nogoo9",
-						containers: [],
-					}),
-			);
-			expect(result.isError).toBe(true);
-			expect(result.message).toContain(
-				"Forbidden: Missing required scope: mcp:write",
-			);
-		});
-	});
-
-	describe("security hardening: context isolation & reserved labels", () => {
-		test("ignores forged args.jwtPayload when AUTH_ENABLED=true", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const listSpy = spyOn(coreApi, "listNamespacedPod").mockResolvedValue({
-				items: [],
-			} as any);
-
-			const handler = registeredTools.get("list_pods")!;
-			// Empty requestContextStore -> fails even with forged admin args.jwtPayload
-			const unauthResult = await handler({
-				namespace: "nogoo9",
-				jwtPayload: {
-					sub: "admin-user",
-					scope: "nogoo9:admin",
-					realm_access: { roles: ["nogoo9-admin"] },
-				},
-			});
-			expect(unauthResult.isError).toBe(true);
-			expect(unauthResult.message).toContain(
-				"Unauthorized: jwtPayload required",
-			);
-			expect(listSpy).not.toHaveBeenCalled();
-
-			// Non-admin in store -> forged admin args.jwtPayload cannot elevate privilege
-			await requestContextStore.run(
-				{ jwtPayload: { sub: "regular-user", scope: "nogoo9:read" } },
-				() =>
-					handler({
-						namespace: "nogoo9",
-						jwtPayload: {
-							sub: "admin-user",
-							scope: "nogoo9:admin",
-							realm_access: { roles: ["nogoo9-admin"] },
+			{
+				name: "reader-pod",
+				patch: {
+					metadata: {
+						annotations: {
+							"custom.io/note": "updated",
+							[ANNOTATION_KEYS.WORKSPACE_NAME]: "My Pod",
 						},
-					}),
-			);
-			expect(listSpy).toHaveBeenCalledTimes(1);
-			expect((listSpy.mock.calls[0] as any)[0].labelSelector).toBe(
-				"nogoo9/user-sub=regular-user",
-			);
+					},
+				},
+			},
+		);
+		expect(patched.isError).toBeUndefined();
+		expect(
+			harness.fake.getPod("reader-pod", "nogoo9")?.metadata?.annotations?.[
+				ANNOTATION_KEYS.WORKSPACE_NAME
+			],
+		).toBe("My Pod");
+
+		const deleted = await harness.callToolAs(
+			viewerWithWriteScopeJwt,
+			"delete_pod",
+			{
+				name: "reader-pod",
+			},
+		);
+		expect(deleted.isError).toBeUndefined();
+		expect(harness.fake.getPod("reader-pod", "nogoo9")).toBeUndefined();
+	});
+
+	test("security hardening: rejects reserved labels, reserved control annotations, and unsafe non-admin pod specs/patches", async () => {
+		process.env.AUTH_ENABLED = "true";
+		harness = await createMcpTestHarness({
+			pods: [
+				{
+					metadata: {
+						name: "alice-pod",
+						namespace: "nogoo9",
+						labels: {
+							[ANNOTATION_KEYS.MANAGED_BY]: "nogoo9-spawner",
+							[ANNOTATION_KEYS.USER_SUB]: "alice",
+						},
+					},
+					spec: { containers: [{ name: "main", image: "node:20" }] },
+				},
+			],
 		});
 
-		test("create_pod rejects reserved app and nogoo9/* labels", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const handler = registeredTools.get("create_pod")!;
-
-			const res1 = await requestContextStore.run(
-				{ jwtPayload: { sub: "user-1", scope: "nogoo9:write" } },
-				() =>
-					handler({
-						name: "evil-pod",
-						containers: [{ name: "c", image: "alpine" }],
-						labels: { app: "nogoo9-mcp" },
-					}),
-			);
-			expect(res1.isError).toBe(true);
-			expect(res1.message).toContain("Reserved pod label 'app'");
-
-			const res2 = await requestContextStore.run(
-				{ jwtPayload: { sub: "user-1", scope: "nogoo9:write" } },
-				() =>
-					handler({
-						name: "evil-pod",
-						containers: [{ name: "c", image: "alpine" }],
-						labels: { "nogoo9/user-sub": "other-user" },
-					}),
-			);
-			expect(res2.isError).toBe(true);
-			expect(res2.message).toContain("Reserved pod label 'nogoo9/user-sub'");
+		// Forged jwtPayload in args cannot bypass auth
+		const forged = await harness.callToolAs(undefined, "list_pods", {
+			jwtPayload: adminJwt,
 		});
+		expect(forged.isError).toBe(true);
 
-		test("patch_pod rejects reserved labels including null removal patches", async () => {
-			process.env.AUTH_ENABLED = "true";
-			const patchSpy = spyOn(coreApi, "patchNamespacedPod").mockResolvedValue({
-				metadata: { name: "pod-1", resourceVersion: "2" },
-			} as any);
-			const handler = registeredTools.get("patch_pod")!;
-
-			const res1 = await requestContextStore.run(
-				{ jwtPayload: { sub: "user-1", scope: "nogoo9:write" } },
-				() =>
-					handler({
-						name: "pod-1",
-						patch: { metadata: { labels: { "nogoo9/user-sub": null } } },
-					}),
-			);
-			expect(res1.isError).toBe(true);
-			expect(res1.message).toContain("Reserved pod label 'nogoo9/user-sub'");
-			expect(patchSpy).not.toHaveBeenCalled();
-
-			const res2 = await requestContextStore.run(
-				{ jwtPayload: { sub: "user-1", scope: "nogoo9:write" } },
-				() =>
-					handler({
-						name: "pod-1",
-						patch: { metadata: { labels: { app: "nogoo9-mcp" } } },
-					}),
-			);
-			expect(res2.isError).toBe(true);
-			expect(res2.message).toContain("Reserved pod label 'app'");
-			expect(patchSpy).not.toHaveBeenCalled();
+		// Reserved labels in create_pod & patch_pod
+		const badLabelCreate = await harness.callToolAs(devAliceJwt, "create_pod", {
+			name: "bad-label-pod",
+			containers: [{ name: "c", image: "alpine" }],
+			labels: { app: "nogoo9-mcp" },
 		});
+		expect(badLabelCreate.isError).toBe(true);
+		expect(badLabelCreate.text).toContain("Reserved pod label 'app'");
+
+		const badLabelPatch = await harness.callToolAs(devAliceJwt, "patch_pod", {
+			name: "alice-pod",
+			patch: { metadata: { labels: { "nogoo9/user-sub": null } } },
+		});
+		expect(badLabelPatch.isError).toBe(true);
+		expect(badLabelPatch.text).toContain(
+			"Reserved pod label 'nogoo9/user-sub'",
+		);
+
+		// Reserved control annotations in create_pod & patch_pod
+		for (const key of [
+			ANNOTATION_KEYS.TEMPLATE_REF,
+			ANNOTATION_KEYS.WORKSPACE_AUTH_MODE,
+			ANNOTATION_KEYS.IAM_ROLE_ARN,
+			ANNOTATION_KEYS.USER_SUB,
+			ANNOTATION_KEYS.ALLOWED_ROLES,
+			ANNOTATION_KEYS.INIT_COMMAND,
+			"nogoo9/api.stats.port",
+		]) {
+			const badPatch = await harness.callToolAs(devAliceJwt, "patch_pod", {
+				name: "alice-pod",
+				patch: { metadata: { annotations: { [key]: "tampered" } } },
+			});
+			expect(badPatch.isError).toBe(true);
+			expect(badPatch.text).toContain(`Reserved pod annotation '${key}'`);
+		}
+
+		// Non-admin unsafe spec fields blocked in create_pod
+		const unsafeSpecs: Array<Record<string, unknown>> = [
+			{ hostNetwork: true, containers: [{ name: "c", image: "alpine" }] },
+			{
+				containers: [
+					{ name: "c", image: "alpine", securityContext: { privileged: true } },
+				],
+			},
+			{
+				containers: [{ name: "c", image: "alpine" }],
+				volumes: [{ name: "hp", hostPath: { path: "/etc" } }],
+			},
+			{
+				serviceAccountName: "cluster-admin",
+				containers: [{ name: "c", image: "alpine" }],
+			},
+		];
+		for (let i = 0; i < unsafeSpecs.length; i++) {
+			const res = await harness.callToolAs(devAliceJwt, "create_pod", {
+				name: `unsafe-${i}`,
+				...unsafeSpecs[i],
+			});
+			expect(res.isError).toBe(true);
+			expect(res.text).toContain("Forbidden");
+		}
+
+		// Admin CAN create privileged pod
+		const adminPrivileged = await harness.callToolAs(adminJwt, "create_pod", {
+			name: "admin-priv",
+			hostNetwork: true,
+			containers: [{ name: "c", image: "alpine" }],
+		});
+		expect(adminPrivileged.isError).toBeUndefined();
+
+		// Non-admin unsafe patch fields blocked in patch_pod
+		for (const specPatch of [
+			{ hostNetwork: true },
+			{ serviceAccountName: "evil-sa" },
+			{ volumes: [{ name: "hp", hostPath: { path: "/" } }] },
+			{
+				containers: [{ name: "main", securityContext: { privileged: true } }],
+			},
+		]) {
+			const badPatch = await harness.callToolAs(devAliceJwt, "patch_pod", {
+				name: "alice-pod",
+				patch: { spec: specPatch },
+			});
+			expect(badPatch.isError).toBe(true);
+			expect(badPatch.text).toContain("Forbidden");
+		}
+	});
+
+	test("list_registry_images reads REGISTRY_URL dynamically and queries a real HTTP registry server", async () => {
+		registryServer = http.createServer((req, res) => {
+			if (req.url === "/v2/_catalog") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						repositories: ["nogoo9/node", "nogoo9/python", "other/redis"],
+					}),
+				);
+				return;
+			}
+			if (req.url === "/v2/nogoo9/node/tags/list") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ tags: ["20", "22"] }));
+				return;
+			}
+			if (req.url === "/v2/nogoo9/python/tags/list") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ tags: ["3.12"] }));
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) =>
+			registryServer!.listen(0, "127.0.0.1", () => resolve()),
+		);
+		const addr = registryServer.address();
+		const port = typeof addr === "object" && addr ? addr.port : 0;
+
+		harness = await createMcpTestHarness();
+
+		// Before REGISTRY_URL is set -> empty
+		const unconfigured = await harness.callToolAs(
+			undefined,
+			"list_registry_images",
+		);
+		expect(unconfigured.isError).toBeUndefined();
+		expect(unconfigured.structuredContent?.images).toEqual([]);
+
+		// Set REGISTRY_URL AFTER server registration -> handler reads dynamically!
+		process.env.REGISTRY_URL = `http://127.0.0.1:${port}`;
+		const res = await harness.callToolAs(undefined, "list_registry_images", {
+			repository: "nogoo9/",
+		});
+		expect(res.isError).toBeUndefined();
+		expect(res.structuredContent?.images).toEqual([
+			`127.0.0.1:${port}/nogoo9/node:20`,
+			`127.0.0.1:${port}/nogoo9/node:22`,
+			`127.0.0.1:${port}/nogoo9/python:3.12`,
+		]);
 	});
 });

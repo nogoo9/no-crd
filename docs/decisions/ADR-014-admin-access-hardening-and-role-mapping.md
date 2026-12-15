@@ -15,7 +15,7 @@ In the pod lifecycle orchestrator, security constraints are enforced at the Mode
 We need to harden administrative operations to prevent privilege escalation. Specifically:
 - Admin actions (listing all workspaces/pods, deleting resources of other users, spawning workspaces with custom owner subjects) must require both the admin role and a specific admin scope (`AUTH_REQUIRED_ADMIN_SCOPE`, default `"nogoo9:admin"`).
 - The admin scope should satisfy standard read and write scope checks so that admin clients do not need to request separate read/write scopes explicitly.
-- Tokens completely lacking a scope claim must bypass scope validation, allowing fallback role configuration to determine access.
+- Scope validation must fail closed when a required scope is configured and the token lacks a matching scope claim (only bypassing scope checks when the corresponding `AUTH_REQUIRED_*_SCOPE` setting is explicitly unset to `""` or the subject is listed in `AUTH_ADMIN_USERS`).
 
 ## Decision
 Implement a hardened admin access policy and scope hierarchy in the authentication module:
@@ -28,8 +28,8 @@ Implement a hardened admin access policy and scope hierarchy in the authenticati
 2. **Scope Hierarchy Resolution**:
    Update `hasRequiredScope` so that if the requested scope is a standard read/write scope, it returns `true` if the payload contains the configured admin scope.
 
-3. **Scope Bypass for Scope-less Tokens**:
-   If the token payload contains no scope claim (e.g. `scope` or `scp` claim is missing, null, or empty), `hasRequiredScope` automatically returns `true`, allowing the role-check phase of validation to decide access.
+3. **Fail-Closed Scope Enforcement**:
+   If a required scope (`AUTH_REQUIRED_READ_SCOPE`, `AUTH_REQUIRED_WRITE_SCOPE`, or `AUTH_REQUIRED_ADMIN_SCOPE`) is configured (non-empty) and the token payload contains no scope claim (or lacks a matching scope), `hasRequiredScope` fails closed and returns `false`. Scope checks are only skipped when the configured required scope is explicitly empty (`""`) or the user subject is whitelisted in `AUTH_ADMIN_USERS`.
 
 4. **Integration with MCP Tools**:
    Refactor all administrative authorization checks in pod tools (`src/mcp/pods.ts`) and spawner tools (`src/mcp/spawner.ts`) to use `verifyAccessOrThrow(jwtPayload, "admin")`.
@@ -51,5 +51,5 @@ Implement a hardened admin access policy and scope hierarchy in the authenticati
 
 ## Consequences
 - Admin operations are secured against tokens that have only the admin role but standard read/write scopes.
-- Bypassing scope checks for scope-less tokens ensures backward compatibility for credentials that rely exclusively on role assignments.
+- Failing closed when scope claims are absent prevents privilege escalation or unauthorized access via scope-less tokens whenever scope enforcement is configured.
 - Keycloak configurations, sandbox deployments, and E2E authentication scripts require updates to request and map the `"nogoo9:admin"` scope.

@@ -7,31 +7,28 @@ import { z } from "zod";
 import { ANNOTATION_KEYS, config } from "~/config/index.js";
 import {
 	assertNoReservedPodLabels,
+	assertSafeNonAdminPodSpec,
 	createPodFromArgs,
 	DEFAULT_NAMESPACE,
 	errorResult,
 	extractUserIdentity,
 	getAccessibleNamespaces,
+	isAdminUser,
 	type K8sContext,
 	MODE,
 	type PodCreateArgs,
 	PodSpecSchema,
 	podToSummary,
-	requestContextStore,
 	resolveNamespace,
 	verifyAccessOrThrow,
 } from "~/k8s/index.js";
+import {
+	assertNoReservedPodAnnotations,
+	assertSafeNonAdminPodPatch,
+	resolveActiveJwt,
+} from "~/mcp/shared.js";
 
 const logger = getLogger(["nogoo9", "mcp-pods"]);
-
-function resolveActiveJwt(
-	jwtPayload: Record<string, unknown> | undefined,
-): Record<string, unknown> | undefined {
-	const store = requestContextStore.getStore();
-	return config.auth.enabled
-		? store?.jwtPayload
-		: jwtPayload || store?.jwtPayload;
-}
 
 export const ListPodsOutputSchema = z.object({
 	pods: z.array(
@@ -166,7 +163,11 @@ export function registerPodTools(
 				limit,
 				jwtPayload,
 			}) => {
-				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+				const ns = resolveNamespace(
+					namespace,
+					config.k8s.mode,
+					config.k8s.namespace,
+				);
 				const authEnabled = config.auth.enabled;
 				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
@@ -185,12 +186,7 @@ export function registerPodTools(
 							activeJwtPayload,
 							config.auth.subJsonPath,
 						);
-						try {
-							verifyAccessOrThrow(activeJwtPayload, "admin");
-							isAdmin = true;
-						} catch (_) {
-							isAdmin = false;
-						}
+						isAdmin = isAdminUser(activeJwtPayload);
 					} catch (err) {
 						return errorResult(k8sContext.kc, err, { pods: [] });
 					}
@@ -236,7 +232,11 @@ export function registerPodTools(
 							const allRes = await k8sContext.coreApi.listNamespacedPod({
 								namespace: ns,
 							});
-							unmanagedCount = allRes.items.length - summaries.length;
+							unmanagedCount = (allRes.items ?? []).filter(
+								(p) =>
+									p.metadata?.labels?.[ANNOTATION_KEYS.MANAGED_BY] !==
+									MANAGED_BY_VALUE,
+							).length;
 						} catch {
 							// If we can't count, that's fine — just omit
 						}
@@ -305,7 +305,11 @@ export function registerPodTools(
 				_meta: UI_META,
 			},
 			async ({ name, namespace, jwtPayload }) => {
-				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+				const ns = resolveNamespace(
+					namespace,
+					config.k8s.mode,
+					config.k8s.namespace,
+				);
 				const authEnabled = config.auth.enabled;
 				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
@@ -324,12 +328,7 @@ export function registerPodTools(
 							activeJwtPayload,
 							config.auth.subJsonPath,
 						);
-						try {
-							verifyAccessOrThrow(activeJwtPayload, "admin");
-							isAdmin = true;
-						} catch (_) {
-							isAdmin = false;
-						}
+						isAdmin = isAdminUser(activeJwtPayload);
 					} catch (err) {
 						return errorResult(k8sContext.kc, err, { pod: {} });
 					}
@@ -396,10 +395,15 @@ export function registerPodTools(
 				_meta: UI_META,
 			},
 			async ({ name, namespace, jwtPayload, ...specArgs }) => {
-				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+				const ns = resolveNamespace(
+					namespace,
+					config.k8s.mode,
+					config.k8s.namespace,
+				);
 				const authEnabled = config.auth.enabled;
 				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
+				let isAdmin = false;
 				if (authEnabled) {
 					if (!activeJwtPayload) {
 						return errorResult(
@@ -409,11 +413,12 @@ export function registerPodTools(
 						);
 					}
 					try {
-						verifyAccessOrThrow(activeJwtPayload, "write");
+						verifyAccessOrThrow(activeJwtPayload, "workspace:write");
 						sub = extractUserIdentity(
 							activeJwtPayload,
 							config.auth.subJsonPath,
 						);
+						isAdmin = isAdminUser(activeJwtPayload);
 					} catch (err) {
 						return errorResult(k8sContext.kc, err, { name: "", namespace: "" });
 					}
@@ -427,6 +432,12 @@ export function registerPodTools(
 				);
 				try {
 					assertNoReservedPodLabels(specArgs.labels);
+					assertNoReservedPodAnnotations(specArgs.annotations, {
+						allowWorkspaceName: true,
+					});
+					if (authEnabled && !isAdmin) {
+						assertSafeNonAdminPodSpec(specArgs as PodCreateArgs);
+					}
 					const finalSpecArgs = {
 						...specArgs,
 						labels: {
@@ -495,7 +506,11 @@ export function registerPodTools(
 				_meta: UI_META,
 			},
 			async ({ name, namespace, gracePeriodSeconds, jwtPayload }) => {
-				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+				const ns = resolveNamespace(
+					namespace,
+					config.k8s.mode,
+					config.k8s.namespace,
+				);
 				const authEnabled = config.auth.enabled;
 				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
@@ -509,17 +524,12 @@ export function registerPodTools(
 						);
 					}
 					try {
-						verifyAccessOrThrow(activeJwtPayload, "write");
+						verifyAccessOrThrow(activeJwtPayload, "workspace:write");
 						sub = extractUserIdentity(
 							activeJwtPayload,
 							config.auth.subJsonPath,
 						);
-						try {
-							verifyAccessOrThrow(activeJwtPayload, "admin");
-							isAdmin = true;
-						} catch (_) {
-							isAdmin = false;
-						}
+						isAdmin = isAdminUser(activeJwtPayload);
 					} catch (err) {
 						return errorResult(k8sContext.kc, err, { name: "", namespace: "" });
 					}
@@ -603,7 +613,11 @@ export function registerPodTools(
 				_meta: UI_META,
 			},
 			async ({ name, namespace, patch, jwtPayload }) => {
-				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+				const ns = resolveNamespace(
+					namespace,
+					config.k8s.mode,
+					config.k8s.namespace,
+				);
 				const authEnabled = config.auth.enabled;
 				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
@@ -621,17 +635,12 @@ export function registerPodTools(
 						);
 					}
 					try {
-						verifyAccessOrThrow(activeJwtPayload, "write");
+						verifyAccessOrThrow(activeJwtPayload, "workspace:write");
 						sub = extractUserIdentity(
 							activeJwtPayload,
 							config.auth.subJsonPath,
 						);
-						try {
-							verifyAccessOrThrow(activeJwtPayload, "admin");
-							isAdmin = true;
-						} catch (_) {
-							isAdmin = false;
-						}
+						isAdmin = isAdminUser(activeJwtPayload);
 					} catch (err) {
 						return errorResult(k8sContext.kc, err, {
 							name: "",
@@ -648,13 +657,23 @@ export function registerPodTools(
 					},
 				);
 				try {
-					assertNoReservedPodLabels(
-						(
-							patch as
-								| { metadata?: { labels?: Record<string, unknown> } }
-								| undefined
-						)?.metadata?.labels,
-					);
+					const patchMetadata = (
+						patch as
+							| {
+									metadata?: {
+										labels?: Record<string, unknown>;
+										annotations?: Record<string, unknown>;
+									};
+							  }
+							| undefined
+					)?.metadata;
+					assertNoReservedPodLabels(patchMetadata?.labels);
+					assertNoReservedPodAnnotations(patchMetadata?.annotations, {
+						allowWorkspaceName: true,
+					});
+					if (authEnabled && !isAdmin) {
+						assertSafeNonAdminPodPatch(patch);
+					}
 					// Only fetch pod when access checks are needed
 					if (config.k8s.managedOnly || (authEnabled && !isAdmin)) {
 						const podForCheck = await k8sContext.coreApi.readNamespacedPod({
@@ -790,7 +809,11 @@ export function registerPodTools(
 				previous,
 				jwtPayload,
 			}) => {
-				const ns = resolveNamespace(namespace, MODE, DEFAULT_NAMESPACE);
+				const ns = resolveNamespace(
+					namespace,
+					config.k8s.mode,
+					config.k8s.namespace,
+				);
 				const authEnabled = config.auth.enabled;
 				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				let sub = "";
@@ -809,12 +832,7 @@ export function registerPodTools(
 							activeJwtPayload,
 							config.auth.subJsonPath,
 						);
-						try {
-							verifyAccessOrThrow(activeJwtPayload, "admin");
-							isAdmin = true;
-						} catch (_) {
-							isAdmin = false;
-						}
+						isAdmin = isAdminUser(activeJwtPayload);
 					} catch (err) {
 						return errorResult(k8sContext.kc, err, { logs: "" });
 					}
@@ -931,8 +949,8 @@ export function registerPodTools(
 				try {
 					const namespaces = await getAccessibleNamespaces(
 						k8sContext.coreApi,
-						MODE,
-						DEFAULT_NAMESPACE,
+						config.k8s.mode,
+						config.k8s.namespace,
 					);
 					logger.debug("Found {count} accessible namespaces", {
 						count: namespaces.length,
@@ -966,14 +984,14 @@ export function registerPodTools(
 		);
 	}
 
-	const registryUrl = config.k8s.registryUrl;
+	const initialRegistryUrl = config.k8s.registryUrl;
 	if (enabledTools.includes("list_registry_images")) {
 		registerAppTool(
 			server,
 			"list_registry_images",
 			{
-				description: registryUrl
-					? `List images available in the configured registry (${registryUrl})`
+				description: initialRegistryUrl
+					? `List images available in the configured registry (${initialRegistryUrl})`
 					: "List images available in the registry (set REGISTRY_URL env var to configure)",
 				inputSchema: {
 					repository: z
@@ -986,6 +1004,7 @@ export function registerPodTools(
 				_meta: UI_META,
 			},
 			async ({ repository, jwtPayload }) => {
+				const registryUrl = config.k8s.registryUrl;
 				const authEnabled = config.auth.enabled;
 				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				if (authEnabled) {

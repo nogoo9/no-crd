@@ -1,14 +1,17 @@
-import { createHmac } from "node:crypto";
+import { Buffer } from "node:buffer";
 import http from "node:http";
-import * as k8s from "@kubernetes/client-node";
+import type net from "node:net";
 import type { TrustProxyConfig } from "~/config/server.js";
 import {
 	_resetSessionKeyForTesting,
-	initK8sContext,
 	type K8sContext,
 	resolveSessionSecret,
 } from "~/k8s/index.js";
+import { createFakeK8s } from "~/test-utils/fake-k8s.js";
+import { signHs256Jwt } from "~/test-utils/fake-oidc.js";
 import { createFastifyApp, resetMcpServer } from "./index.js";
+
+export { signHs256Jwt };
 
 export interface RecordedUpstreamRequest {
 	method: string;
@@ -36,6 +39,8 @@ export async function startUpstreamHttpServer(
 	) => void,
 ): Promise<UpstreamTestServer> {
 	const requests: RecordedUpstreamRequest[] = [];
+	const activeSockets = new Set<net.Socket>();
+	let closePromise: Promise<void> | null = null;
 	const server = http.createServer((req, res) => {
 		const chunks: Buffer[] = [];
 		req.on("data", (c: Buffer) => chunks.push(c));
@@ -56,6 +61,13 @@ export async function startUpstreamHttpServer(
 		});
 	});
 
+	server.on("connection", (socket: net.Socket) => {
+		activeSockets.add(socket);
+		socket.once("close", () => {
+			activeSockets.delete(socket);
+		});
+	});
+
 	await new Promise<void>((resolve) =>
 		server.listen(0, "127.0.0.1", () => resolve()),
 	);
@@ -66,29 +78,20 @@ export async function startUpstreamHttpServer(
 		port,
 		url: `http://127.0.0.1:${port}`,
 		requests,
-		close: () =>
-			new Promise<void>((resolve) => {
-				server.close(() => resolve());
-			}),
+		close: () => {
+			if (!closePromise) {
+				closePromise = new Promise<void>((resolve) => {
+					server.close(() => resolve());
+					server.closeAllConnections?.();
+					for (const socket of activeSockets) {
+						socket.destroy();
+					}
+					activeSockets.clear();
+				});
+			}
+			return closePromise;
+		},
 	};
-}
-
-/**
- * Signs an HS256 JWT payload for integration tests without external OIDC fixtures.
- */
-export function signHs256Jwt(
-	payload: Record<string, unknown>,
-	secret: string,
-	headerExtra: Record<string, unknown> = {},
-): string {
-	const header = Buffer.from(
-		JSON.stringify({ alg: "HS256", typ: "JWT", ...headerExtra }),
-	).toString("base64url");
-	const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
-	const sig = createHmac("sha256", secret)
-		.update(`${header}.${body}`)
-		.digest("base64url");
-	return `${header}.${body}.${sig}`;
 }
 
 /**
@@ -112,64 +115,61 @@ export interface MockK8sHandlers {
 }
 
 /**
- * Builds a `K8sContext` backed by configurable mock CoreV1Api/AuthorizationV1Api handlers.
+ * Builds a `K8sContext` backed by `createFakeK8s()` with optional handler overrides
+ * for backward compatibility with existing server tests.
  */
 export function createMockK8sContext(
 	handlers: MockK8sHandlers = {},
 ): K8sContext {
-	const kc = new k8s.KubeConfig();
-	kc.loadFromString(`
-apiVersion: v1
-clusters:
-- cluster:
-    server: https://localhost:8443
-  name: test-cluster
-contexts:
-- context:
-    cluster: test-cluster
-    user: test-user
-  name: test-context
-current-context: test-context
-kind: Config
-preferences: {}
-users:
-- name: test-user
-  user:
-    token: test-token
-`);
+	const fake = createFakeK8s();
 
-	const mockCoreApi = {
-		listNamespacedPod:
-			handlers.listNamespacedPod ?? (async () => ({ items: [] })),
-		readNamespacedPod:
-			handlers.readNamespacedPod ?? (async () => ({ metadata: {} })),
-		listNamespacedConfigMap: async () => ({ items: [] }),
-		readNamespacedConfigMap:
-			handlers.readNamespacedConfigMap ?? (async () => ({})),
-		readNamespacedSecret:
-			handlers.readNamespacedSecret ??
-			(async () => {
-				throw { response: { statusCode: 404 } };
-			}),
-		createNamespacedSecret:
-			handlers.createNamespacedSecret ?? (async () => ({})),
-		listNamespace: async () => ({ items: [] }),
-	};
+	if (handlers.listNamespacedPod) {
+		fake.coreApi.listNamespacedPod = handlers.listNamespacedPod as any;
+	}
+	if (handlers.readNamespacedPod) {
+		fake.coreApi.readNamespacedPod = handlers.readNamespacedPod as any;
+	}
+	if (handlers.readNamespacedConfigMap) {
+		fake.coreApi.readNamespacedConfigMap =
+			handlers.readNamespacedConfigMap as any;
+	}
+	if (handlers.readNamespacedSecret) {
+		fake.coreApi.readNamespacedSecret = handlers.readNamespacedSecret as any;
+	}
+	if (handlers.createNamespacedSecret) {
+		fake.coreApi.createNamespacedSecret =
+			handlers.createNamespacedSecret as any;
+	}
+	if (handlers.createSelfSubjectAccessReview) {
+		fake.authApi.createSelfSubjectAccessReview =
+			handlers.createSelfSubjectAccessReview as any;
+	}
 
-	const mockAuthApi = {
-		createSelfSubjectAccessReview:
-			handlers.createSelfSubjectAccessReview ??
-			(async () => ({ status: { allowed: true } })),
-	};
+	return fake.context;
+}
 
-	const originalMakeApiClient = kc.makeApiClient;
-	kc.makeApiClient = ((apiClass: any) => {
-		if (apiClass === k8s.CoreV1Api) return mockCoreApi;
-		if (apiClass === k8s.AuthorizationV1Api) return mockAuthApi;
-		return originalMakeApiClient.call(kc, apiClass);
-	}) as any;
+/**
+ * Snapshots a list of environment variables so a test can restore them cleanly in `afterEach`.
+ */
+export function saveEnv(keys: string[]): Record<string, string | undefined> {
+	const saved: Record<string, string | undefined> = {};
+	for (const k of keys) {
+		saved[k] = process.env[k];
+	}
+	return saved;
+}
 
-	return initK8sContext(kc);
+/**
+ * Restores environment variables captured by `saveEnv`.
+ */
+export function restoreEnv(saved: Record<string, string | undefined>): void {
+	for (const [k, v] of Object.entries(saved)) {
+		if (v === undefined) {
+			delete process.env[k];
+		} else {
+			process.env[k] = v;
+		}
+	}
 }
 
 /**

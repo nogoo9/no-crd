@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
 	appendSetCookie,
 	computeRefreshCookieTtl,
+	computeTokenCookieTtl,
 	extractUserIdentity,
 	extractUserRoles,
 	extractUserScopes,
@@ -10,6 +11,7 @@ import {
 	formatCookie,
 	InvalidUserIdentityError,
 	resolveCookieSecure,
+	WORKSPACE_ID_REGEX,
 } from "~/auth/index.js";
 import { config } from "~/config/index.js";
 import {
@@ -26,6 +28,7 @@ import {
 	reconstructSessionPayload,
 	requestContextStore,
 	resolveNamespace,
+	validateTokenAudience,
 	verifySessionCookie,
 	verifyToken,
 } from "~/k8s/index.js";
@@ -38,8 +41,8 @@ import { authorizeAndResolveWorkspaceProxy } from "./proxy-common.js";
 
 const logger = getLogger(["nogoo9", "auth"]);
 
-let cachedTokenEndpoint: string | null = null;
-let lastDiscoveryFetch = 0;
+const cachedTokenEndpoint = new Map<string, string>();
+const lastDiscoveryFetch = new Map<string, number>();
 const DISCOVERY_CACHE_TTL = 300000; // 5 minutes
 
 async function getTokenEndpoint(): Promise<string> {
@@ -55,11 +58,10 @@ async function getTokenEndpoint(): Promise<string> {
 		);
 	}
 
-	if (
-		cachedTokenEndpoint &&
-		Date.now() - lastDiscoveryFetch < DISCOVERY_CACHE_TTL
-	) {
-		return cachedTokenEndpoint;
+	const cached = cachedTokenEndpoint.get(discoveryUrl);
+	const lastFetch = lastDiscoveryFetch.get(discoveryUrl) ?? 0;
+	if (cached && Date.now() - lastFetch < DISCOVERY_CACHE_TTL) {
+		return cached;
 	}
 
 	try {
@@ -73,15 +75,15 @@ async function getTokenEndpoint(): Promise<string> {
 		if (!data.token_endpoint) {
 			throw new Error("OIDC Discovery response is missing token_endpoint");
 		}
-		cachedTokenEndpoint = data.token_endpoint;
-		lastDiscoveryFetch = Date.now();
-		return cachedTokenEndpoint;
+		cachedTokenEndpoint.set(discoveryUrl, data.token_endpoint);
+		lastDiscoveryFetch.set(discoveryUrl, Date.now());
+		return data.token_endpoint;
 	} catch (err) {
 		logger.error("Failed to fetch OIDC discovery document: {error}", {
 			error: err instanceof Error ? err.message : String(err),
 		});
-		if (cachedTokenEndpoint) {
-			return cachedTokenEndpoint;
+		if (cached) {
+			return cached;
 		}
 		throw err;
 	}
@@ -94,40 +96,85 @@ export {
 
 import {
 	_testInflightRefreshes,
+	_testRecentRefreshes,
 	deduplicateRefreshCall,
+	OidcRefreshError,
 	type RefreshResult,
+	_resetRefreshCachesForTesting as resetSingleflightCachesForTesting,
 } from "./auth-singleflight.js";
 
-export { _testInflightRefreshes };
+export function _resetRefreshCachesForTesting(): void {
+	resetSingleflightCachesForTesting();
+	cachedTokenEndpoint.clear();
+	lastDiscoveryFetch.clear();
+}
+
+export { _testInflightRefreshes, _testRecentRefreshes, OidcRefreshError };
+
+function stripTokenQueryParam(rawUrl: string): string {
+	try {
+		const url = new URL(rawUrl, "http://localhost");
+		if (url.searchParams.has("token")) {
+			url.searchParams.delete("token");
+		}
+		return `${url.pathname}${url.search}${url.hash}`;
+	} catch {
+		return rawUrl;
+	}
+}
 
 /**
  * Performs a refresh token exchange against the OIDC provider.
  * Uses singleflight deduplication: concurrent calls with the same
  * refresh token share a single in-flight request to avoid race
- * conditions with refresh token rotation.
+ * conditions with refresh token rotation, while validating `expectedAudience`
+ * per caller using each request's own host/proto.
  */
-export function performTokenRefresh(
-	request: FastifyRequest,
+export async function performTokenRefresh(
+	request: FastifyRequest | any,
 	decryptedRefresh: string,
-	sessKey: string,
-	basePrefix: string,
+	_sessKeyOrBasePrefix?: string,
+	maybeBasePrefix?: string,
 ): Promise<RefreshResult> {
-	return deduplicateRefreshCall(decryptedRefresh, () =>
-		executeTokenRefresh(request, decryptedRefresh, sessKey, basePrefix),
+	const basePrefix =
+		maybeBasePrefix !== undefined
+			? maybeBasePrefix
+			: typeof _sessKeyOrBasePrefix === "string" &&
+					(_sessKeyOrBasePrefix === "" || _sessKeyOrBasePrefix.startsWith("/"))
+				? _sessKeyOrBasePrefix
+				: getBasePrefix();
+
+	const result = await deduplicateRefreshCall(decryptedRefresh, () =>
+		executeTokenRefresh(decryptedRefresh),
 	);
+
+	let expectedAudience: string | undefined;
+	try {
+		const { host, proto } = getRequestHostAndProto(request);
+		expectedAudience = `${proto}://${host}${basePrefix}`;
+	} catch (_) {}
+	validateTokenAudience(result.jwtPayload, expectedAudience);
+
+	return result;
 }
 
 /**
  * Core refresh token exchange logic — called at most once per
  * unique refresh token via the singleflight wrapper above.
+ * Intentionally pure and caller-agnostic (no request-specific expectedAudience).
  */
 async function executeTokenRefresh(
-	request: FastifyRequest,
 	decryptedRefresh: string,
-	_sessKey: string,
-	basePrefix: string,
 ): Promise<RefreshResult> {
-	const tokenEndpoint = await getTokenEndpoint();
+	let tokenEndpoint: string;
+	try {
+		tokenEndpoint = await getTokenEndpoint();
+	} catch (err) {
+		throw new OidcRefreshError(
+			err instanceof Error ? err.message : String(err),
+			{ isDefinitiveRejection: false },
+		);
+	}
 	const clientId = config.auth.clientId || "";
 	const clientSecret = config.auth.clientSecret || "";
 
@@ -138,41 +185,93 @@ async function executeTokenRefresh(
 	if (clientId) params.set("client_id", clientId);
 	if (clientSecret) params.set("client_secret", clientSecret);
 
-	const refreshRes = await fetch(tokenEndpoint, {
-		method: "POST",
-		headers: {
-			"Content-Type": "application/x-www-form-urlencoded",
-		},
-		body: params.toString(),
-		signal: AbortSignal.timeout(5000),
-	});
-
-	if (!refreshRes.ok) {
-		const errText = await refreshRes.text().catch(() => "");
-		throw new Error(
-			`OIDC refresh endpoint returned HTTP ${refreshRes.status}: ${errText}`,
+	let refreshRes: Response;
+	try {
+		refreshRes = await fetch(tokenEndpoint, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/x-www-form-urlencoded",
+			},
+			body: params.toString(),
+			signal: AbortSignal.timeout(5000),
+		});
+	} catch (err) {
+		throw new OidcRefreshError(
+			`OIDC refresh request failed: ${err instanceof Error ? err.message : String(err)}`,
+			{ isDefinitiveRejection: false },
 		);
 	}
 
-	const tokenData = (await refreshRes.json()) as {
+	if (!refreshRes.ok) {
+		const errText = await refreshRes.text().catch(() => "");
+		let errorCode: string | undefined;
+		try {
+			const parsedErr = JSON.parse(errText) as { error?: unknown };
+			if (typeof parsedErr?.error === "string") {
+				errorCode = parsedErr.error;
+			}
+		} catch (_) {}
+		const isDefinitiveRejection =
+			refreshRes.status === 400 ||
+			refreshRes.status === 401 ||
+			errorCode === "invalid_grant" ||
+			errorCode === "invalid_token";
+		throw new OidcRefreshError(
+			`OIDC refresh endpoint returned HTTP ${refreshRes.status}: ${errText}`,
+			{
+				statusCode: refreshRes.status,
+				errorCode,
+				isDefinitiveRejection,
+			},
+		);
+	}
+
+	let tokenData: {
 		access_token?: string;
 		refresh_token?: string;
 		refresh_expires_in?: number;
+		error?: string;
 	};
-	if (!tokenData.access_token) {
-		throw new Error("OIDC refresh response did not contain access_token");
+	try {
+		tokenData = (await refreshRes.json()) as typeof tokenData;
+	} catch {
+		throw new OidcRefreshError("OIDC refresh response contained invalid JSON", {
+			statusCode: refreshRes.status,
+			isDefinitiveRejection: false,
+		});
 	}
 
-	let expectedAudience: string | undefined;
-	try {
-		const { host, proto } = getRequestHostAndProto(request);
-		expectedAudience = `${proto}://${host}${basePrefix}`;
-	} catch (_) {}
+	if (
+		tokenData.error === "invalid_grant" ||
+		tokenData.error === "invalid_token"
+	) {
+		throw new OidcRefreshError(
+			`OIDC refresh rejected with ${tokenData.error}`,
+			{
+				statusCode: refreshRes.status,
+				errorCode: tokenData.error,
+				isDefinitiveRejection: true,
+			},
+		);
+	}
 
-	const jwtPayload = await verifyToken(
-		tokenData.access_token,
-		expectedAudience,
-	);
+	if (!tokenData.access_token) {
+		throw new OidcRefreshError(
+			"OIDC refresh response did not contain access_token",
+			{ statusCode: refreshRes.status, isDefinitiveRejection: false },
+		);
+	}
+
+	// Verify signature, exp, nbf, iss without embedding caller-specific expectedAudience
+	let jwtPayload: any;
+	try {
+		jwtPayload = await verifyToken(tokenData.access_token);
+	} catch (err) {
+		throw new OidcRefreshError(
+			`Refreshed access token verification failed: ${err instanceof Error ? err.message : String(err)}`,
+			{ isDefinitiveRejection: false },
+		);
+	}
 	const rotatedRefreshToken = tokenData.refresh_token || decryptedRefresh;
 
 	return {
@@ -223,55 +322,185 @@ export function registerAuthHooks(
 ) {
 	const basePrefix = getBasePrefix();
 
+	const sessionCookiePath = `${basePrefix}/`;
+
+	const emitSessionCookie = (
+		reply: FastifyReply,
+		payload: Record<string, unknown>,
+		sessKey: string,
+		secureCookie: boolean,
+	) => {
+		const sessCookie = createSessionCookie(
+			payload,
+			sessKey,
+			config.auth.sessionTtlSeconds,
+			config.auth.subJsonPath,
+			config.auth.rolesJsonPath,
+			config.auth.scopeJsonPath,
+		);
+		appendSetCookie(
+			reply,
+			formatCookie(
+				"nocr_sess",
+				sessCookie,
+				{
+					path: sessionCookiePath,
+					httpOnly: true,
+					sameSite: "Lax",
+					maxAge: config.auth.sessionTtlSeconds,
+				},
+				secureCookie,
+			),
+		);
+	};
+
+	const emitRefreshCookie = (
+		reply: FastifyReply,
+		rotatedRefreshToken: string,
+		refreshExpiresIn: number | undefined,
+		sessKey: string,
+		secureCookie: boolean,
+	) => {
+		const encryptedNewRefresh = encryptRefreshToken(
+			rotatedRefreshToken,
+			sessKey,
+		);
+		const refreshTtl = computeRefreshCookieTtl(refreshExpiresIn);
+		appendSetCookie(
+			reply,
+			formatCookie(
+				"nocr_refresh",
+				encryptedNewRefresh,
+				{
+					path: sessionCookiePath,
+					httpOnly: true,
+					sameSite: "Lax",
+					maxAge: refreshTtl,
+				},
+				secureCookie,
+			),
+		);
+	};
+
+	const emitTokenCookie = (
+		reply: FastifyReply,
+		rawToken: string,
+		payload: Record<string, unknown>,
+		workspaceId: string,
+		secureCookie: boolean,
+	) => {
+		const tokenPath = `${basePrefix}/route/${workspaceId}/`;
+		const tokenTtl = computeTokenCookieTtl(payload);
+		if (tokenTtl > 0) {
+			appendSetCookie(
+				reply,
+				formatCookie(
+					"nocr_token",
+					rawToken,
+					{
+						path: tokenPath,
+						httpOnly: true,
+						sameSite: "Lax",
+						maxAge: tokenTtl,
+					},
+					secureCookie,
+				),
+			);
+		} else {
+			appendSetCookie(
+				reply,
+				formatClearCookie("nocr_token", tokenPath, secureCookie),
+			);
+		}
+	};
+
 	// Global hooks for token parsing
 	api.addHook("preHandler", async (request, reply) => {
 		if (!config.auth.enabled) {
 			return;
 		}
 
+		const reqPathOnly = (request.url || "").split("?")[0] || "";
+		const isExplicitRefreshRoute = reqPathOnly.endsWith("/_auth/refresh");
+		const isLogoutRoute =
+			request.method === "POST" &&
+			(reqPathOnly === `${basePrefix}/logout` ||
+				reqPathOnly === `${basePrefix}/mcp/logout`);
+		const workspaceIdParam = (
+			request.params as { workspaceId?: string } | undefined
+		)?.workspaceId;
+		const validWorkspaceId =
+			workspaceIdParam && WORKSPACE_ID_REGEX.test(workspaceIdParam)
+				? workspaceIdParam
+				: undefined;
+		const tokenCookiePath = validWorkspaceId
+			? `${basePrefix}/route/${validWorkspaceId}/`
+			: "/";
+
 		let token: string | null = null;
+		let tokenSource: "bearer" | "query" | "cookie" | null = null;
 		const authHeader = request.headers.authorization;
 		if (authHeader?.toLowerCase().startsWith("bearer ")) {
 			token = authHeader.substring(7);
+			tokenSource = "bearer";
 		} else {
 			try {
 				const urlObj = new URL(
 					request.url,
 					`http://${request.headers.host || "localhost"}`,
 				);
-				token = urlObj.searchParams.get("token");
+				const queryToken = urlObj.searchParams.get("token");
+				if (queryToken) {
+					token = queryToken;
+					tokenSource = "query";
+				}
 			} catch (_) {}
 			if (!token) {
-				token =
-					extractTokenFromCookie(request.headers.cookie, "nocr_token") || null;
+				const cookieToken = extractTokenFromCookie(
+					request.headers.cookie,
+					"nocr_token",
+				);
+				if (cookieToken) {
+					token = cookieToken;
+					tokenSource = "cookie";
+				}
 			}
 		}
 
 		let jwtPayload: any;
 		let authError: Error | null = null;
 
-		// Check nocr_sess session cookie before JWT verification
 		const sessKey = getSessionKey();
 		const secureCookie = resolveCookieSecure(request);
-		if (!token && sessKey) {
+
+		const tryAuthenticateSessionCookie = () => {
+			if (!sessKey) return false;
 			const sessCookie = extractTokenFromCookie(
 				request.headers.cookie,
 				"nocr_sess",
 			);
-			if (sessCookie) {
-				const sessPayload = verifySessionCookie(sessCookie, sessKey);
-				if (sessPayload) {
-					jwtPayload = reconstructSessionPayload(
-						sessPayload.sub,
-						sessPayload.roles,
-						sessPayload.scopes,
-					);
-					(request as any).sessionAuthenticated = true;
-					logger.debug("Authenticated via session cookie for user {sub}", {
-						sub: sessPayload.sub,
-					});
-				}
+			if (!sessCookie) return false;
+			const sessPayload = verifySessionCookie(sessCookie, sessKey);
+			if (!sessPayload) return false;
+			jwtPayload = reconstructSessionPayload(
+				sessPayload.sub,
+				sessPayload.roles,
+				sessPayload.scopes,
+			);
+			(request as any).sessionAuthenticated = true;
+			authError = null;
+			logger.debug("Authenticated via session cookie for user {sub}", {
+				sub: sessPayload.sub,
+			});
+			if (!isLogoutRoute) {
+				emitSessionCookie(reply, jwtPayload, sessKey, secureCookie);
 			}
+			return true;
+		};
+
+		// Check nocr_sess session cookie before JWT verification when no token is present
+		if (!token && sessKey) {
+			tryAuthenticateSessionCookie();
 		}
 
 		if (!jwtPayload && token) {
@@ -290,53 +519,40 @@ export function registerAuthHooks(
 					if (idErr instanceof InvalidUserIdentityError) {
 						(request as any).invalidIdentityError = idErr;
 						(request as any).jwtPayload = undefined;
-						(request as any).token = token;
+						(request as any).token = undefined;
 						(request as any).authError = idErr;
 						return;
 					}
 					throw idErr;
 				}
 
-				// Mint root-scoped nocr_sess on successful JWT verification
-				if (jwtPayload && sessKey) {
-					const sessCookie = createSessionCookie(
-						jwtPayload,
-						sessKey,
-						config.auth.sessionTtlSeconds,
-						config.auth.subJsonPath,
-						config.auth.rolesJsonPath,
-						config.auth.scopeJsonPath,
-					);
-					appendSetCookie(
-						reply,
-						formatCookie(
-							"nocr_sess",
-							sessCookie,
-							{
-								path: "/",
-								httpOnly: true,
-								sameSite: "Lax",
-								maxAge: config.auth.sessionTtlSeconds,
-							},
-							secureCookie,
-						),
-					);
+				// Mint nocr_sess on successful JWT verification
+				if (jwtPayload && sessKey && !isLogoutRoute) {
+					emitSessionCookie(reply, jwtPayload, sessKey, secureCookie);
 				}
 			} catch (err) {
 				authError = err instanceof Error ? err : new Error(String(err));
 				logger.warn("Token verification failed: {error}", {
 					error: authError.message,
 				});
+				jwtPayload = undefined;
+				token = null;
+				if (tokenSource === "cookie") {
+					appendSetCookie(
+						reply,
+						formatClearCookie("nocr_token", tokenCookiePath, secureCookie),
+					);
+				}
 			}
 		}
 
 		// Try transparent token refresh using nocr_refresh cookie if not authenticated
-		// (skip explicit /_auth/refresh calls so ownership/mode checks run before cookie emission)
-		const reqPathOnly = (request.url || "").split("?")[0] || "";
-		const isExplicitRefreshRoute = reqPathOnly.endsWith("/_auth/refresh");
+		// (skip explicit /_auth/refresh and POST /logout calls)
+		let refreshDefinitivelyRejected = false;
 		if (
 			!jwtPayload &&
 			!isExplicitRefreshRoute &&
+			!isLogoutRoute &&
 			config.auth.enabled &&
 			sessKey
 		) {
@@ -358,8 +574,12 @@ export function registerAuthHooks(
 							basePrefix,
 						);
 
+						let refreshedSub = "";
 						try {
-							extractUserIdentity(result.jwtPayload, config.auth.subJsonPath);
+							refreshedSub = extractUserIdentity(
+								result.jwtPayload,
+								config.auth.subJsonPath,
+							);
 						} catch (idErr) {
 							if (idErr instanceof InvalidUserIdentityError) {
 								(request as any).invalidIdentityError = idErr;
@@ -376,66 +596,57 @@ export function registerAuthHooks(
 						authError = null;
 
 						logger.info("Transparent token refresh successful for user {sub}", {
-							sub: jwtPayload.sub,
+							sub: refreshedSub,
 						});
 
-						// Mint new session cookie
-						const newSessCookie = createSessionCookie(
-							jwtPayload,
-							sessKey,
-							config.auth.sessionTtlSeconds,
-							config.auth.subJsonPath,
-							config.auth.rolesJsonPath,
-							config.auth.scopeJsonPath,
-						);
-						appendSetCookie(
+						emitSessionCookie(reply, jwtPayload, sessKey, secureCookie);
+						emitRefreshCookie(
 							reply,
-							formatCookie(
-								"nocr_sess",
-								newSessCookie,
-								{
-									path: "/",
-									httpOnly: true,
-									sameSite: "Lax",
-									maxAge: config.auth.sessionTtlSeconds,
-								},
-								secureCookie,
-							),
-						);
-
-						// Rotate refresh token
-						const encryptedNewRefresh = encryptRefreshToken(
 							result.rotatedRefreshToken,
+							result.refreshExpiresIn,
 							sessKey,
+							secureCookie,
 						);
-						const refreshTtl = computeRefreshCookieTtl(result.refreshExpiresIn);
-						appendSetCookie(
-							reply,
-							formatCookie(
-								"nocr_refresh",
-								encryptedNewRefresh,
-								{
-									path: "/",
-									httpOnly: true,
-									sameSite: "Lax",
-									maxAge: refreshTtl,
-								},
+						if (validWorkspaceId) {
+							emitTokenCookie(
+								reply,
+								token,
+								jwtPayload,
+								validWorkspaceId,
 								secureCookie,
-							),
-						);
+							);
+						}
 						reply.header("x-refreshed-token", token);
 					}
 				} catch (err) {
 					logger.warn("Failed transparent token refresh: {error}", {
 						error: err instanceof Error ? err.message : String(err),
 					});
-					// Clear the stale refresh cookie to prevent repeated futile round-trips to the IdP
-					appendSetCookie(
-						reply,
-						formatClearCookie("nocr_refresh", "/", secureCookie),
-					);
+					// Clear the stale refresh cookie ONLY on definitive IdP token rejection
+					if (err instanceof OidcRefreshError && err.isDefinitiveRejection) {
+						refreshDefinitivelyRejected = true;
+						appendSetCookie(
+							reply,
+							formatClearCookie(
+								"nocr_refresh",
+								sessionCookiePath,
+								secureCookie,
+							),
+						);
+					}
 				}
 			}
+		}
+
+		// If an expired/invalid nocr_token cookie was cleared and refresh was absent or transiently unavailable,
+		// fall through cleanly to nocr_sess so active sessions remain authenticated.
+		if (
+			!jwtPayload &&
+			tokenSource === "cookie" &&
+			!refreshDefinitivelyRejected &&
+			sessKey
+		) {
+			tryAuthenticateSessionCookie();
 		}
 
 		(request as any).jwtPayload = jwtPayload;
@@ -477,7 +688,7 @@ export function registerAuthHooks(
 			const acceptHeader = request.headers.accept || "";
 			if (request.method === "GET" && acceptHeader.includes("text/html")) {
 				(request as any)._authResponseSent = true;
-				const currentUrl = request.url;
+				const currentUrl = stripTokenQueryParam(request.url);
 				const loginUrl = `${basePrefix || ""}/?redirect_uri=${encodeURIComponent(currentUrl)}`;
 				reply.redirect(loginUrl);
 				await reply;
@@ -679,6 +890,14 @@ export function registerAuthHooks(
 				workspaceId,
 				rawPath: request.url,
 				method: request.method,
+				isWebSocket: false,
+				skipApiMatching: Boolean(
+					(
+						request.routeOptions?.config as
+							| { isWorkspaceAuthRoute?: boolean }
+							| undefined
+					)?.isWorkspaceAuthRoute,
+				),
 				jwtPayload: (request as any).jwtPayload,
 				rawToken: (request as any).token || null,
 				usedSessionCookie: Boolean((request as any).sessionAuthenticated),
@@ -707,10 +926,16 @@ export function registerAuthHooks(
 						if (err instanceof InvalidUserIdentityError) {
 							throw err;
 						}
-						appendSetCookie(
-							reply,
-							formatClearCookie("nocr_refresh", "/", secureCookie),
-						);
+						if (err instanceof OidcRefreshError && err.isDefinitiveRejection) {
+							appendSetCookie(
+								reply,
+								formatClearCookie(
+									"nocr_refresh",
+									sessionCookiePath,
+									secureCookie,
+								),
+							);
+						}
 						return null;
 					}
 				},
@@ -718,6 +943,42 @@ export function registerAuthHooks(
 
 			if (resolution.annotations) {
 				(request as any).workspaceAnnotations = resolution.annotations;
+			}
+
+			if (resolution.refreshed) {
+				const sessKey = getSessionKey();
+				(request as any).jwtPayload = resolution.jwtPayload;
+				(request as any).token = resolution.rawToken;
+				(request as any).authError = null;
+				(request as any).sessionAuthenticated = false;
+
+				if (sessKey && resolution.jwtPayload) {
+					emitSessionCookie(
+						reply,
+						resolution.jwtPayload,
+						sessKey,
+						secureCookie,
+					);
+					emitRefreshCookie(
+						reply,
+						resolution.refreshed.rotatedRefreshToken,
+						resolution.refreshed.refreshExpiresIn,
+						sessKey,
+						secureCookie,
+					);
+					if (resolution.rawToken && resolution.ok) {
+						emitTokenCookie(
+							reply,
+							resolution.rawToken,
+							resolution.jwtPayload,
+							workspaceId,
+							secureCookie,
+						);
+					}
+				}
+				if (resolution.rawToken) {
+					reply.header("x-refreshed-token", resolution.rawToken);
+				}
 			}
 
 			if (!resolution.ok) {
@@ -736,7 +997,8 @@ export function registerAuthHooks(
 					const acceptHeader = request.headers.accept || "";
 					if (request.method === "GET" && acceptHeader.includes("text/html")) {
 						(request as any)._authResponseSent = true;
-						const loginUrl = `${basePrefix || ""}/?redirect_uri=${encodeURIComponent(request.url)}`;
+						const currentUrl = stripTokenQueryParam(request.url);
+						const loginUrl = `${basePrefix || ""}/?redirect_uri=${encodeURIComponent(currentUrl)}`;
 						reply.redirect(loginUrl);
 						await reply;
 						return reply;
@@ -753,6 +1015,10 @@ export function registerAuthHooks(
 					);
 				}
 
+				if (resolution.status === 405 && resolution.allowMethods?.length) {
+					reply.header("Allow", resolution.allowMethods.join(", "));
+				}
+
 				return sendErrorResponse(
 					request,
 					reply,
@@ -763,68 +1029,14 @@ export function registerAuthHooks(
 				);
 			}
 
-			if (resolution.refreshed) {
-				const sessKey = getSessionKey();
-				(request as any).jwtPayload = resolution.jwtPayload;
-				(request as any).token = resolution.rawToken;
-				(request as any).authError = null;
-				(request as any).sessionAuthenticated = false;
-
-				if (sessKey && resolution.jwtPayload) {
-					const newSessCookie = createSessionCookie(
-						resolution.jwtPayload,
-						sessKey,
-						config.auth.sessionTtlSeconds,
-						config.auth.subJsonPath,
-						config.auth.rolesJsonPath,
-						config.auth.scopeJsonPath,
-					);
-					appendSetCookie(
-						reply,
-						formatCookie(
-							"nocr_sess",
-							newSessCookie,
-							{
-								path: "/",
-								httpOnly: true,
-								sameSite: "Lax",
-								maxAge: config.auth.sessionTtlSeconds,
-							},
-							secureCookie,
-						),
-					);
-					const encryptedNewRefresh = encryptRefreshToken(
-						resolution.refreshed.rotatedRefreshToken,
-						sessKey,
-					);
-					const refreshTtl = computeRefreshCookieTtl(
-						resolution.refreshed.refreshExpiresIn,
-					);
-					appendSetCookie(
-						reply,
-						formatCookie(
-							"nocr_refresh",
-							encryptedNewRefresh,
-							{
-								path: "/",
-								httpOnly: true,
-								sameSite: "Lax",
-								maxAge: refreshTtl,
-							},
-							secureCookie,
-						),
-					);
-				}
-				if (resolution.rawToken) {
-					reply.header("x-refreshed-token", resolution.rawToken);
-				}
-			}
-
 			if (resolution.rewrittenUrl && request.raw) {
 				request.raw.url = resolution.rewrittenUrl;
 			}
 
-			const upstreamUrl = `http://${resolution.podIP}:${resolution.port}`;
+			const upstreamHost = resolution.podIP.includes(":")
+				? `[${resolution.podIP}]`
+				: resolution.podIP;
+			const upstreamUrl = `http://${upstreamHost}:${resolution.port}`;
 			(request as any).tmpUpstream = upstreamUrl;
 			(request as any).workspaceId = workspaceId;
 			(request as any).workspaceAnnotations = resolution.annotations;

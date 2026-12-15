@@ -34,8 +34,8 @@ export const LABELS = {
  */
 export function resolveNamespace(
 	requested: string | undefined,
-	mode: string,
-	defaultNs: string,
+	mode: string = config.k8s.mode,
+	defaultNs: string = config.k8s.namespace,
 ): string {
 	const resolved = mode === "namespaced" ? defaultNs : (requested ?? defaultNs);
 	logger.debug(
@@ -60,8 +60,8 @@ export function resolveNamespace(
  */
 export async function getAccessibleNamespaces(
 	api: k8s.CoreV1Api,
-	mode: string,
-	defaultNs: string,
+	mode: string = config.k8s.mode,
+	defaultNs: string = config.k8s.namespace,
 ): Promise<string[]> {
 	logger.info(
 		"Discovering accessible namespaces. Mode: {mode}, defaultNs: {defaultNs}",
@@ -106,13 +106,17 @@ export async function getAccessibleNamespaces(
 				const k8sErr = getK8sError(e);
 				if (k8sErr.statusCode === 403) {
 					logger.debug("Namespace access denied (forbidden): {name}", { name });
-					return null;
+				} else {
+					logger.warn(
+						"Namespace access check failed on {name} (status {status}): {error}",
+						{
+							name,
+							status: k8sErr.statusCode ?? "unknown",
+							error: e,
+						},
+					);
 				}
-				logger.warn("Non-fatal namespace check error on {name}: {error}", {
-					name,
-					error: e,
-				});
-				return name;
+				return null;
 			}
 		}),
 	);

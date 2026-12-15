@@ -1,5 +1,12 @@
 import { getLogger } from "@logtape/logtape";
 import type { FastifyInstance } from "fastify";
+
+declare module "fastify" {
+	interface FastifyContextConfig {
+		isWorkspaceAuthRoute?: boolean;
+	}
+}
+
 import {
 	appendSetCookie,
 	computeRefreshCookieTtl,
@@ -23,9 +30,10 @@ import {
 	isAdminUser,
 	MODE,
 	resolveNamespace,
+	TokenAudienceError,
 	verifySessionCookie,
 } from "~/k8s/index.js";
-import { performTokenRefresh } from "~/server/auth.js";
+import { OidcRefreshError, performTokenRefresh } from "~/server/auth.js";
 import {
 	getBasePrefix,
 	getRequestHostAndProto,
@@ -62,6 +70,7 @@ export function registerProxyAuthRoutes(
 		"/route/:workspaceId/_auth/token",
 		{
 			config: {
+				isWorkspaceAuthRoute: true,
 				rateLimit: {
 					max: config.server.rateLimitMax,
 					timeWindow: config.server.rateLimitWindow,
@@ -148,6 +157,7 @@ export function registerProxyAuthRoutes(
 		"/route/:workspaceId/_auth/authorize",
 		{
 			config: {
+				isWorkspaceAuthRoute: true,
 				rateLimit: {
 					max: config.server.rateLimitMax,
 					timeWindow: config.server.rateLimitWindow,
@@ -204,9 +214,10 @@ export function registerProxyAuthRoutes(
 			let relativePath = "";
 			try {
 				const { host, proto } = getRequestHostAndProto(request);
-				const url = new URL(redirectUri, `${proto}://${host}`);
+				const baseUrl = new URL(`${proto}://${host}`);
+				const url = new URL(redirectUri, baseUrl);
 				if (
-					url.host !== host ||
+					url.host !== baseUrl.host ||
 					(url.protocol !== "http:" && url.protocol !== "https:")
 				) {
 					reply.status(400);
@@ -353,7 +364,90 @@ export function registerProxyAuthRoutes(
 			}
 
 			const secureCookie = resolveCookieSecure(request);
+			const sessionCookiePath = `${basePrefix}/`;
 			const tokenCookiePath = `${basePrefix}/route/${workspaceId}/`;
+			const isNoAuth = isWorkspaceAuthModeEnabled(annotations, "no-auth");
+			const podSub =
+				pod.metadata?.labels?.[ANNOTATION_KEYS.USER_SUB] ||
+				pod.metadata?.annotations?.[ANNOTATION_KEYS.USER_SUB];
+
+			const checkAuthorizedForWorkspace = (
+				payload: Record<string, unknown>,
+			):
+				| { ok: true }
+				| { ok: false; status: number; error: string; message: string } => {
+				if (isNoAuth) {
+					return { ok: true };
+				}
+				const userSub = extractUserIdentity(payload, config.auth.subJsonPath);
+				const isAdmin = isAdminUser(payload);
+				const routeAuth = checkRouteScopeAndRole(payload, "GET", isAdmin);
+				if (!routeAuth.ok) {
+					return {
+						ok: false,
+						status: 403,
+						error: "Forbidden",
+						message: routeAuth.message,
+					};
+				}
+				if (
+					!isCallerAuthorizedForVisibility({
+						visibility: "private",
+						podSub,
+						userSub,
+						isAdmin,
+						jwtPayload: payload,
+					})
+				) {
+					return {
+						ok: false,
+						status: 403,
+						error: "Forbidden",
+						message: `Access Denied: Caller "${userSub}" does not own workspace "${workspaceId}".`,
+					};
+				}
+				return { ok: true };
+			};
+
+			// Authorize caller identity BEFORE refreshing if already authenticated (e.g. via nocr_sess)
+			const preJwtPayload = (request as any).jwtPayload as
+				| Record<string, unknown>
+				| undefined;
+			const preInvalidIdentityError = (request as any).invalidIdentityError as
+				| InvalidUserIdentityError
+				| undefined;
+			if (preInvalidIdentityError && !isNoAuth) {
+				reply.status(403);
+				return reply.send({
+					error: "Forbidden",
+					message: `${preInvalidIdentityError.message} Check AUTH_SUB_JSONPATH (currently: ${config.auth.subJsonPath}).`,
+				});
+			}
+			if (preJwtPayload) {
+				try {
+					const preCheck = checkAuthorizedForWorkspace(preJwtPayload);
+					if (!preCheck.ok) {
+						reply.status(preCheck.status);
+						return reply.send({
+							error: preCheck.error,
+							message: preCheck.message,
+						});
+					}
+				} catch (err) {
+					if (err instanceof InvalidUserIdentityError) {
+						reply.status(403);
+						return reply.send({
+							error: "Forbidden",
+							message: `${err.message} Check AUTH_SUB_JSONPATH (currently: ${config.auth.subJsonPath}).`,
+						});
+					}
+					reply.status(403);
+					return reply.send({
+						error: "Forbidden",
+						message: "Forbidden",
+					});
+				}
+			}
 
 			let result: Awaited<ReturnType<typeof performTokenRefresh>>;
 			try {
@@ -367,55 +461,90 @@ export function registerProxyAuthRoutes(
 				logger.warn("Token refresh failed on _auth/refresh: {error}", {
 					error: err instanceof Error ? err.message : String(err),
 				});
-				appendSetCookie(
-					reply,
-					formatClearCookie("nocr_refresh", "/", secureCookie),
-				);
-				reply.status(401);
+				if (err instanceof TokenAudienceError) {
+					reply.status(401);
+					return reply.send({
+						error: "Unauthorized",
+						message: err.message,
+					});
+				}
+				if (err instanceof OidcRefreshError && err.isDefinitiveRejection) {
+					appendSetCookie(
+						reply,
+						formatClearCookie("nocr_refresh", sessionCookiePath, secureCookie),
+					);
+					reply.status(401);
+					return reply.send({
+						error: "Unauthorized",
+						message: "Failed to refresh token",
+					});
+				}
+				reply.status(503);
 				return reply.send({
-					error: "Unauthorized",
-					message: "Failed to refresh token",
+					error: "Service Unavailable",
+					message: "Identity provider temporarily unavailable",
 				});
 			}
 
-			try {
-				const userSub = extractUserIdentity(
+			const persistRotatedSessionAndRefreshCookies = () => {
+				const newSessCookie = createSessionCookie(
 					result.jwtPayload,
+					sessKey,
+					config.auth.sessionTtlSeconds,
 					config.auth.subJsonPath,
+					config.auth.rolesJsonPath,
+					config.auth.scopeJsonPath,
 				);
-				const isAdmin = isAdminUser(result.jwtPayload);
-				const isNoAuth = isWorkspaceAuthModeEnabled(annotations, "no-auth");
+				const encryptedNewRefresh = encryptRefreshToken(
+					result.rotatedRefreshToken,
+					sessKey,
+				);
+				const refreshTtl = computeRefreshCookieTtl(result.refreshExpiresIn);
 
-				if (!isNoAuth) {
-					const routeAuth = checkRouteScopeAndRole(
-						result.jwtPayload,
-						"GET",
-						isAdmin,
-					);
-					if (!routeAuth.ok) {
-						reply.status(403);
-						return reply.send({
-							error: "Forbidden",
-							message: routeAuth.message,
-						});
-					}
+				appendSetCookie(
+					reply,
+					formatCookie(
+						"nocr_sess",
+						newSessCookie,
+						{
+							path: sessionCookiePath,
+							httpOnly: true,
+							sameSite: "Lax",
+							maxAge: config.auth.sessionTtlSeconds,
+						},
+						secureCookie,
+					),
+				);
+				appendSetCookie(
+					reply,
+					formatCookie(
+						"nocr_refresh",
+						encryptedNewRefresh,
+						{
+							path: sessionCookiePath,
+							httpOnly: true,
+							sameSite: "Lax",
+							maxAge: refreshTtl,
+						},
+						secureCookie,
+					),
+				);
+			};
 
-					const podSub = pod.metadata?.labels?.[ANNOTATION_KEYS.USER_SUB];
-					if (
-						!isCallerAuthorizedForVisibility({
-							visibility: "private",
-							podSub,
-							userSub,
-							isAdmin,
-							jwtPayload: result.jwtPayload,
-						})
-					) {
-						reply.status(403);
-						return reply.send({
-							error: "Forbidden",
-							message: `Access Denied: Caller "${userSub}" does not own workspace "${workspaceId}".`,
-						});
+			try {
+				const postCheck = checkAuthorizedForWorkspace(result.jwtPayload);
+				if (!postCheck.ok) {
+					// Never burn a rotated single-use refresh token when refresh ran before 403
+					if (result.rotatedRefreshToken !== decryptedRefresh) {
+						try {
+							persistRotatedSessionAndRefreshCookies();
+						} catch {}
 					}
+					reply.status(postCheck.status);
+					return reply.send({
+						error: postCheck.error,
+						message: postCheck.message,
+					});
 				}
 			} catch (err) {
 				if (err instanceof InvalidUserIdentityError) {
@@ -432,49 +561,8 @@ export function registerProxyAuthRoutes(
 				});
 			}
 
-			const newSessCookie = createSessionCookie(
-				result.jwtPayload,
-				sessKey,
-				config.auth.sessionTtlSeconds,
-				config.auth.subJsonPath,
-				config.auth.rolesJsonPath,
-				config.auth.scopeJsonPath,
-			);
-			const encryptedNewRefresh = encryptRefreshToken(
-				result.rotatedRefreshToken,
-				sessKey,
-			);
-			const refreshTtl = computeRefreshCookieTtl(result.refreshExpiresIn);
+			persistRotatedSessionAndRefreshCookies();
 			const tokenTtl = computeTokenCookieTtl(result.jwtPayload);
-
-			appendSetCookie(
-				reply,
-				formatCookie(
-					"nocr_sess",
-					newSessCookie,
-					{
-						path: "/",
-						httpOnly: true,
-						sameSite: "Lax",
-						maxAge: config.auth.sessionTtlSeconds,
-					},
-					secureCookie,
-				),
-			);
-			appendSetCookie(
-				reply,
-				formatCookie(
-					"nocr_refresh",
-					encryptedNewRefresh,
-					{
-						path: "/",
-						httpOnly: true,
-						sameSite: "Lax",
-						maxAge: refreshTtl,
-					},
-					secureCookie,
-				),
-			);
 			if (tokenTtl > 0) {
 				appendSetCookie(
 					reply,

@@ -27,6 +27,7 @@ export async function registerStaticRoutes(
 		prefix: "/ui/",
 		name: "ui",
 		index: false,
+		dotfiles: "deny",
 		decorateReply: false,
 		setHeaders: (res: any) => {
 			for (const [k, v] of Object.entries(CORS_HEADERS)) {
@@ -77,6 +78,11 @@ export async function registerStaticRoutes(
 	api.get("/ui", uiHtmlHandler);
 	api.get("/ui/", uiHtmlHandler);
 	api.get("/error.html", errorHtmlHandler);
+	api.get("/ui/error.html", errorHtmlHandler);
+	api.get("/favicon.ico", async (_request, reply) => {
+		setCorsHeaders(reply);
+		return reply.status(204).send();
+	});
 
 	// Static documentation site
 	const docsEnvDir = config.ui.docsDir;
@@ -107,6 +113,7 @@ export async function registerStaticRoutes(
 		name: "docs",
 		extensions: ["html"],
 		index: "index.html",
+		dotfiles: "deny",
 		decorateReply: false,
 		setHeaders: (res: any) => {
 			for (const [k, v] of Object.entries(CORS_HEADERS)) {
@@ -120,6 +127,7 @@ export async function registerStaticRoutes(
 	} as any);
 
 	api.get("/docs", async (_request, reply) => {
+		setCorsHeaders(reply);
 		return reply.redirect(`${basePrefix}/docs/`);
 	});
 }

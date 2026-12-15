@@ -1,22 +1,42 @@
 import { randomBytes } from "node:crypto";
-import { Observable } from "@kubernetes/client-node";
 import { getLogger } from "@logtape/logtape";
 import { toDns1123Label, WORKSPACE_ID_REGEX } from "~/auth/index.js";
-import { ANNOTATION_KEYS } from "~/config/index.js";
+import { ANNOTATION_KEYS, config } from "~/config/index.js";
 import {
 	applySpawnerAnnotations,
+	assertNoReservedPodLabels,
+	assertSafeNonAdminPodSpec,
 	createPodFromArgs,
-	DEFAULT_NAMESPACE,
-	findLocalTemplate,
+	isNotFound,
 	type K8sContext,
 	type PodCreateArgs,
-	PodSpecSchema,
-	parseSpecString,
-	parseTemplateRef,
-	readTemplateMap,
+	verifyTemplateAccessOrThrow,
 } from "~/k8s/index.js";
+import {
+	sanitizeStringRecord,
+	sanitizeTemplatePodLabels,
+} from "~/mcp/shared.js";
+import {
+	deletePodIgnoringNotFound,
+	inspectPodFailure,
+	isPodReady,
+	recordUpgradeErrorOnPod,
+	resolveTemplateSpec,
+} from "~/mcp/spawner/helpers.js";
 
 const logger = getLogger(["nogoo9", "mcp-spawner"]);
+
+const LAST_UPGRADE_ERROR_ANNOTATION = "nogoo9/last-upgrade-error";
+const inFlightUpgradesByApi = new WeakMap<object, Set<string>>();
+
+function getInFlightSet(coreApi: object): Set<string> {
+	let set = inFlightUpgradesByApi.get(coreApi);
+	if (!set) {
+		set = new Set<string>();
+		inFlightUpgradesByApi.set(coreApi, set);
+	}
+	return set;
+}
 
 export async function upgradeWorkspaceInner(
 	k8sContext: K8sContext,
@@ -24,416 +44,417 @@ export async function upgradeWorkspaceInner(
 	ns: string,
 	userSub: string,
 	isAdmin: boolean,
+	activeJwtPayload?: Record<string, unknown>,
 ): Promise<{ podName: string }> {
 	if (!WORKSPACE_ID_REGEX.test(id)) {
 		throw new Error(
 			`Invalid workspace ID "${id}". Must match ^[a-zA-Z0-9_-]{1,63}$.`,
 		);
 	}
-	// Find the old workspace pod
-	let labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${id}`;
-	if (!isAdmin) {
-		labelSelector += `,${ANNOTATION_KEYS.USER_SUB}=${userSub}`;
-	}
-	const res = await k8sContext.coreApi.listNamespacedPod({
-		namespace: ns,
-		labelSelector,
-	});
-	if (!res.items || res.items.length === 0) {
-		throw new Error(`Workspace ${id} not found or access denied`);
-	}
-	const oldPod = res.items[0];
-	const oldPodName = oldPod.metadata?.name;
-	if (!oldPodName) {
-		throw new Error(`Workspace pod for ${id} has no name`);
-	}
-	const oldPodSpec = oldPod.spec;
-	if (!oldPodSpec) {
-		throw new Error(`Workspace pod for ${id} has no spec`);
-	}
-	const oldPodAnnotations = oldPod.metadata?.annotations ?? {};
-	const oldPodLabels = oldPod.metadata?.labels ?? {};
-	const oldPodOwner =
-		oldPodLabels[ANNOTATION_KEYS.USER_SUB] ||
-		oldPodAnnotations[ANNOTATION_KEYS.USER_SUB] ||
-		userSub;
-	const templateRef = oldPodAnnotations[ANNOTATION_KEYS.TEMPLATE_REF];
-	if (!templateRef) {
+
+	const upgradeKey = `${ns}/${id}`;
+	const inFlightSet = getInFlightSet(k8sContext.coreApi);
+	if (inFlightSet.has(upgradeKey)) {
 		throw new Error(
-			`Workspace ${id} does not have an associated templateRef annotation`,
+			`Conflict: Workspace "${id}" already has an upgrade in progress`,
 		);
 	}
+	inFlightSet.add(upgradeKey);
 
-	// Fetch new template spec & version
-	const { ns: tmplNs, name: tmplName } = parseTemplateRef(
-		templateRef,
-		DEFAULT_NAMESPACE,
-	);
-	const cm = await readTemplateMap(k8sContext.coreApi, tmplNs, tmplName).catch(
-		() => null,
-	);
-
-	let raw: string | undefined;
-	let newTemplateVersion = "1.0.0";
-	const newTemplateAnnotations: Record<string, string> = {};
-	const newTemplateLabels: Record<string, string> = {};
-
-	// biome-ignore lint/suspicious/noTemplateCurlyInString: template variable placeholder
-	const VAR_USER = "${{user}}";
-	// biome-ignore lint/suspicious/noTemplateCurlyInString: template variable placeholder
-	const VAR_WORKSPACE_ID = "${{workspace_id}}";
-	// biome-ignore lint/suspicious/noTemplateCurlyInString: template variable placeholder
-	const VAR_WORKSPACE = "${{workspace}}";
-	const templateUser = oldPodOwner || "guest";
-
-	if (cm?.data?.spec) {
-		raw = cm.data.spec;
-		newTemplateVersion =
-			cm.metadata?.annotations?.[ANNOTATION_KEYS.TEMPLATE_VERSION] || "1.0.0";
-		if (cm.metadata?.annotations) {
-			for (const [k, v] of Object.entries(cm.metadata.annotations)) {
-				if (k === "__proto__" || k === "constructor") continue;
-				newTemplateAnnotations[k] = v
-					.replaceAll(VAR_USER, templateUser)
-					.replaceAll(VAR_WORKSPACE_ID, id)
-					.replaceAll(VAR_WORKSPACE, id);
-			}
+	try {
+		// Find the old workspace pod(s)
+		let labelSelector = `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${id}`;
+		if (config.auth.enabled && !isAdmin) {
+			labelSelector += `,${ANNOTATION_KEYS.USER_SUB}=${userSub}`;
 		}
-		if (cm.metadata?.labels) {
-			for (const [k, v] of Object.entries(cm.metadata.labels)) {
-				if (k === "__proto__" || k === "constructor") continue;
-				newTemplateLabels[k] = v
-					.replaceAll(VAR_USER, templateUser)
-					.replaceAll(VAR_WORKSPACE_ID, id)
-					.replaceAll(VAR_WORKSPACE, id);
-			}
+		const res = await k8sContext.coreApi.listNamespacedPod({
+			namespace: ns,
+			labelSelector,
+		});
+		if (!res.items || res.items.length === 0) {
+			throw new Error(`Workspace ${id} not found or access denied`);
 		}
-	} else {
-		// Fallback to local/built-in templates
-		const localTmpl = findLocalTemplate(tmplName);
-		if (localTmpl) {
-			raw = JSON.stringify(localTmpl.spec);
-			newTemplateVersion = localTmpl.version || "1.0.0";
-			for (const [k, v] of Object.entries(localTmpl.annotations)) {
-				if (k === "__proto__" || k === "constructor") continue;
-				newTemplateAnnotations[k] = v
-					.replaceAll(VAR_USER, templateUser)
-					.replaceAll(VAR_WORKSPACE_ID, id)
-					.replaceAll(VAR_WORKSPACE, id);
-			}
-			if (localTmpl.labels) {
-				for (const [k, v] of Object.entries(localTmpl.labels)) {
-					if (k === "__proto__" || k === "constructor") continue;
-					newTemplateLabels[k] = v
-						.replaceAll(VAR_USER, templateUser)
-						.replaceAll(VAR_WORKSPACE_ID, id)
-						.replaceAll(VAR_WORKSPACE, id);
-				}
-			}
-		}
-	}
 
-	if (!raw) {
-		throw new Error(
-			`Template "${templateRef}" not found in ConfigMaps, local templates, or built-in templates during upgrade`,
+		const activePods = res.items.filter(
+			(p) =>
+				!p.metadata?.deletionTimestamp &&
+				p.status?.phase !== "Failed" &&
+				p.status?.phase !== "Succeeded",
 		);
-	}
+		if (
+			res.items.length > 1 &&
+			(activePods.length > 1 ||
+				activePods.some((p) => p.metadata?.name?.includes("-up-")))
+		) {
+			throw new Error(
+				`Conflict: Workspace "${id}" already has an upgrade in progress`,
+			);
+		}
 
-	const interpolatedRaw = raw
-		.replaceAll(VAR_USER, templateUser)
-		.replaceAll(VAR_WORKSPACE_ID, id)
-		.replaceAll(VAR_WORKSPACE, id);
-	let parsedSpec = PodSpecSchema.parse(
-		parseSpecString(interpolatedRaw),
-	) as PodCreateArgs;
+		const oldPod = activePods[0] ?? res.items[0];
+		const oldPodName = oldPod.metadata?.name;
+		if (!oldPodName) {
+			throw new Error(`Workspace pod for ${id} has no name`);
+		}
+		const oldPodSpec = oldPod.spec;
+		if (!oldPodSpec) {
+			throw new Error(`Workspace pod for ${id} has no spec`);
+		}
+		const oldPodAnnotations = oldPod.metadata?.annotations ?? {};
+		const oldPodLabels = oldPod.metadata?.labels ?? {};
+		const oldPodOwner =
+			oldPodLabels[ANNOTATION_KEYS.USER_SUB] ||
+			oldPodAnnotations[ANNOTATION_KEYS.USER_SUB] ||
+			userSub;
+		const templateRef = oldPodAnnotations[ANNOTATION_KEYS.TEMPLATE_REF];
+		if (!templateRef) {
+			throw new Error(
+				`Workspace ${id} does not have an associated templateRef annotation`,
+			);
+		}
 
-	// Extract all environment variables from old pod's main container as context
-	const oldContext: Record<string, string> = {};
-	if (oldPodSpec.containers && oldPodSpec.containers.length > 0) {
-		const mainContainer = oldPodSpec.containers[0];
-		if (mainContainer.env) {
-			for (const ev of mainContainer.env) {
-				if (ev.name && ev.value !== undefined) {
+		const templateUser = oldPodOwner || "guest";
+		const resolvedTemplate = await resolveTemplateSpec(
+			k8sContext,
+			templateRef,
+			templateUser,
+			id,
+		);
+		const {
+			version: newTemplateVersion,
+			annotations: newTemplateAnnotations,
+			labels: newTemplateLabels,
+		} = resolvedTemplate;
+		let parsedSpec = resolvedTemplate.spec as PodCreateArgs;
+
+		// Enforce template RBAC against caller's credentials before deleting or spawning pods
+		verifyTemplateAccessOrThrow(
+			newTemplateAnnotations,
+			activeJwtPayload,
+			isAdmin,
+			templateRef,
+		);
+
+		assertNoReservedPodLabels(parsedSpec.labels);
+		const safeTemplateLabels = sanitizeTemplatePodLabels(newTemplateLabels);
+		if (config.auth.enabled && !isAdmin) {
+			assertSafeNonAdminPodSpec(parsedSpec);
+		}
+
+		// Preserve non-nogoo9 user custom annotations + safe user metadata, letting v2 template annotations win
+		const preservedUserAnnotations: Record<string, string> = {};
+		for (const [k, v] of Object.entries(
+			sanitizeStringRecord(oldPodAnnotations),
+		)) {
+			if (!k.startsWith("nogoo9/")) {
+				preservedUserAnnotations[k] = v;
+			}
+		}
+
+		const mergedAnnotations: Record<string, string> = {
+			...preservedUserAnnotations,
+			...newTemplateAnnotations,
+			[ANNOTATION_KEYS.TEMPLATE_REF]: templateRef,
+			[ANNOTATION_KEYS.TEMPLATE_VERSION]: newTemplateVersion,
+			[ANNOTATION_KEYS.USER_SUB]: oldPodOwner,
+		};
+		if (oldPodAnnotations[ANNOTATION_KEYS.WORKSPACE_NAME]) {
+			mergedAnnotations[ANNOTATION_KEYS.WORKSPACE_NAME] =
+				oldPodAnnotations[ANNOTATION_KEYS.WORKSPACE_NAME];
+		}
+		delete mergedAnnotations[LAST_UPGRADE_ERROR_ANNOTATION];
+
+		// Capture v2 template env names on main container so v2 defaults are not overwritten by stale v1 defaults
+		const v2MainContainerName = parsedSpec.containers[0]?.name;
+		const v2MainEnvNames = new Set(
+			(parsedSpec.containers[0]?.env ?? []).map((e) => e.name),
+		);
+		const requiredContextRaw =
+			mergedAnnotations[ANNOTATION_KEYS.REQUIRED_CONTEXT] ?? "";
+		const requiredContextKeys = new Set(
+			requiredContextRaw
+				.split(",")
+				.map((k) => k.trim())
+				.filter(Boolean),
+		);
+
+		const oldMainContainer =
+			oldPodSpec.containers?.find((c) => c.name === v2MainContainerName) ??
+			oldPodSpec.containers?.[0];
+		const oldContext: Record<string, string> = {};
+		if (oldMainContainer?.env) {
+			for (const ev of oldMainContainer.env) {
+				if (
+					ev.name &&
+					ev.value !== undefined &&
+					(!v2MainEnvNames.has(ev.name) || requiredContextKeys.has(ev.name))
+				) {
 					oldContext[ev.name] = ev.value;
 				}
 			}
 		}
-	}
 
-	// Apply annotations/context
-	// Note: We merge annotations first to satisfy required context
-	const mergedAnnotations = {
-		...newTemplateAnnotations,
-		...oldPodAnnotations,
-	};
-	// Update version annotation
-	mergedAnnotations[ANNOTATION_KEYS.TEMPLATE_VERSION] = newTemplateVersion;
-
-	try {
-		parsedSpec = applySpawnerAnnotations(
-			parsedSpec,
-			mergedAnnotations,
-			oldContext,
-		);
-	} catch (err) {
-		throw new Error(
-			`Failed to apply annotations: ${err instanceof Error ? err.message : String(err)}`,
-		);
-	}
-
-	// Merge volumes from old pod to preserve PVCs and dynamic configurations
-	const mergedVolumes = [...(parsedSpec.volumes || [])];
-	if (oldPodSpec.volumes) {
-		for (const oldVol of oldPodSpec.volumes) {
-			const idx = mergedVolumes.findIndex((v) => v.name === oldVol.name);
-			if (idx !== -1) {
-				mergedVolumes[idx] = oldVol as any;
-			} else {
-				mergedVolumes.push(oldVol as any);
-			}
+		try {
+			parsedSpec = applySpawnerAnnotations(
+				parsedSpec,
+				mergedAnnotations,
+				oldContext,
+			);
+		} catch (err) {
+			throw new Error(
+				`Failed to apply annotations: ${err instanceof Error ? err.message : String(err)}`,
+			);
 		}
-	}
-	parsedSpec.volumes = mergedVolumes;
 
-	// Merge volumeMounts and env in container specs to keep custom mounts & env vars
-	if (
-		oldPodSpec.containers &&
-		oldPodSpec.containers.length > 0 &&
-		parsedSpec.containers.length > 0
-	) {
-		const oldMain = oldPodSpec.containers[0];
-		const newMain = parsedSpec.containers[0];
-
-		// Volume mounts
-		const mergedMounts = [...(newMain.volumeMounts || [])];
-		if (oldMain.volumeMounts) {
-			for (const oldMount of oldMain.volumeMounts) {
-				if (!mergedMounts.some((m) => m.name === oldMount.name)) {
-					mergedMounts.push(oldMount as any);
-				}
-			}
-		}
-		newMain.volumeMounts = mergedMounts;
-
-		// Env vars
-		const mergedEnv = [...(newMain.env || [])];
-		if (oldMain.env) {
-			for (const oldEnvVar of oldMain.env) {
-				const idx = mergedEnv.findIndex((e) => e.name === oldEnvVar.name);
+		// Merge volumes from old pod to preserve PVCs and dynamic configurations
+		const mergedVolumes = [...(parsedSpec.volumes || [])];
+		if (oldPodSpec.volumes) {
+			for (const oldVol of oldPodSpec.volumes) {
+				const idx = mergedVolumes.findIndex((v) => v.name === oldVol.name);
 				if (idx !== -1) {
-					mergedEnv[idx] = oldEnvVar as any;
+					mergedVolumes[idx] = oldVol as any;
 				} else {
-					mergedEnv.push(oldEnvVar as any);
+					mergedVolumes.push(oldVol as any);
 				}
 			}
 		}
-		newMain.env = mergedEnv;
-	}
+		parsedSpec.volumes = mergedVolumes;
 
-	// Re-apply labels and serviceAccountName
-	parsedSpec.serviceAccountName =
-		oldPodSpec.serviceAccountName || parsedSpec.serviceAccountName;
-	parsedSpec.labels = {
-		...newTemplateLabels,
-		...oldPodLabels,
-		...(parsedSpec.labels || {}),
-		[ANNOTATION_KEYS.TYPE]: "workspace",
-		[ANNOTATION_KEYS.WORKSPACE_ID]: id,
-		[ANNOTATION_KEYS.MANAGED_BY]: "nogoo9-spawner",
-		[ANNOTATION_KEYS.USER_SUB]: oldPodOwner,
-	};
-	parsedSpec.annotations = {
-		...mergedAnnotations,
-		...(parsedSpec.annotations || {}),
-		[ANNOTATION_KEYS.USER_SUB]: oldPodOwner,
-	};
-
-	// 5. Detect RWO PVCs to decide on recreate vs side-by-side
-	const hasPvc =
-		oldPodSpec.volumes?.some((v) => v.persistentVolumeClaim) ?? false;
-
-	// Generate a unique DNS-1123 compliant pod name for the upgraded pod
-	const suffix = `-up-${randomBytes(3).toString("hex")}`;
-	const basePrefix = toDns1123Label(`ws-${oldPodOwner.slice(0, 10)}-${id}`)
-		.slice(0, 63 - suffix.length)
-		.replace(/-+$/, "");
-	const newPodName = toDns1123Label(`${basePrefix || "ws"}${suffix}`);
-
-	logger.info(
-		"Upgrading workspace {workspaceId}: hasPvc={hasPvc}, oldPod={oldPodName}, newPod={newPodName}",
-		{ workspaceId: id, hasPvc, oldPodName, newPodName },
-	);
-
-	// Start background upgrade workflow
-	if (hasPvc) {
-		// Recreate-style: Spawn new pod, then immediately delete old pod
-		Promise.resolve().then(async () => {
-			try {
-				logger.info(
-					"Upgrading workspace (recreate): Spawning new pod {podName}",
-					{
-						podName: newPodName,
-					},
+		// Merge volumeMounts and non-template env vars across matching container names
+		if (oldPodSpec.containers && parsedSpec.containers.length > 0) {
+			for (const newContainer of parsedSpec.containers) {
+				if (newContainer.name === "spawner-sidecar") continue;
+				const oldContainer = oldPodSpec.containers.find(
+					(c) => c.name === newContainer.name,
 				);
-				await createPodFromArgs(k8sContext.coreApi, ns, newPodName, parsedSpec);
+				if (!oldContainer) continue;
 
-				logger.info(
-					"Upgrading workspace (recreate): Deleting old pod {podName}",
-					{
-						podName: oldPodName,
-					},
-				);
-				await k8sContext.coreApi.deleteNamespacedPod({
-					name: oldPodName,
-					namespace: ns,
-				});
-			} catch (err: any) {
-				logger.error("Failed background recreate-style upgrade: {error}", {
-					error: err instanceof Error ? err.message : String(err),
-				});
-			}
-		});
-	} else {
-		// Side-by-side: Spawn new pod, wait for ready, then delete old pod
-		Promise.resolve().then(async () => {
-			try {
-				logger.info(
-					"Upgrading workspace (side-by-side): Spawning new pod {podName}",
-					{
-						podName: newPodName,
-					},
-				);
-				await createPodFromArgs(k8sContext.coreApi, ns, newPodName, parsedSpec);
-
-				// Poll for readiness (10-minute timeout: 120 attempts of 5 seconds)
-				let ready = false;
-				let lastErrorDetails = "Unknown error during readiness polling";
-				for (let i = 0; i < 120; i++) {
-					try {
-						const podStatus = await k8sContext.coreApi.readNamespacedPod({
-							name: newPodName,
-							namespace: ns,
-						});
-						const phase = podStatus.status?.phase;
-						const podIP = podStatus.status?.podIP;
-						if (phase === "Running" && podIP) {
-							ready = true;
-							break;
+				const mergedMounts = [...(newContainer.volumeMounts || [])];
+				if (oldContainer.volumeMounts) {
+					for (const oldMount of oldContainer.volumeMounts) {
+						if (
+							!mergedMounts.some(
+								(m) =>
+									m.name === oldMount.name ||
+									m.mountPath === oldMount.mountPath,
+							)
+						) {
+							mergedMounts.push(oldMount as any);
 						}
-						const containerStatuses = podStatus.status?.containerStatuses;
-						if (containerStatuses && containerStatuses.length > 0) {
-							const state = containerStatuses[0].state;
-							if (state?.waiting) {
-								lastErrorDetails = `${state.waiting.reason}: ${state.waiting.message}`;
-							} else if (state?.terminated) {
-								lastErrorDetails = `${state.terminated.reason}: ${state.terminated.message}`;
-							}
-						}
-					} catch (e: any) {
-						lastErrorDetails = e instanceof Error ? e.message : String(e);
 					}
-					// Check config/test env variables or default to 5000ms
-					const pollInterval = process.env.NODE_ENV === "test" ? 1 : 5000;
-					await new Promise((resolve) => setTimeout(resolve, pollInterval));
 				}
+				newContainer.volumeMounts = mergedMounts;
 
-				if (!ready) {
-					logger.error(
-						"Failed background upgrade: new pod did not become ready. Details: {details}",
-						{
-							details: lastErrorDetails,
-						},
+				const mergedEnv = [...(newContainer.env || [])];
+				if (oldContainer.env) {
+					for (const oldEnvVar of oldContainer.env) {
+						if (!mergedEnv.some((e) => e.name === oldEnvVar.name)) {
+							mergedEnv.push(oldEnvVar as any);
+						}
+					}
+				}
+				newContainer.env = mergedEnv;
+			}
+		}
+
+		// Re-apply labels, annotations, and serviceAccountName
+		parsedSpec.serviceAccountName =
+			oldPodSpec.serviceAccountName || parsedSpec.serviceAccountName;
+		parsedSpec.labels = {
+			...sanitizeStringRecord(oldPodLabels),
+			...safeTemplateLabels,
+			...(parsedSpec.labels || {}),
+			[ANNOTATION_KEYS.TYPE]: "workspace",
+			[ANNOTATION_KEYS.WORKSPACE_ID]: id,
+			[ANNOTATION_KEYS.MANAGED_BY]: "nogoo9-spawner",
+			[ANNOTATION_KEYS.USER_SUB]: oldPodOwner,
+		};
+		const finalAnnotations: Record<string, string> = {
+			...sanitizeStringRecord(parsedSpec.annotations),
+			...mergedAnnotations,
+			[ANNOTATION_KEYS.USER_SUB]: oldPodOwner,
+		};
+		delete finalAnnotations[LAST_UPGRADE_ERROR_ANNOTATION];
+		parsedSpec.annotations = finalAnnotations;
+
+		// Detect RWO PVCs across BOTH old pod and new template spec
+		const hasPvc = Boolean(
+			oldPodSpec.volumes?.some((v) => v.persistentVolumeClaim) ||
+				parsedSpec.volumes?.some((v) => v.persistentVolumeClaim),
+		);
+
+		// Generate a unique DNS-1123 compliant pod name for the upgraded pod
+		const suffix = `-up-${randomBytes(3).toString("hex")}`;
+		const basePrefix = toDns1123Label(`ws-${oldPodOwner.slice(0, 10)}-${id}`)
+			.slice(0, 63 - suffix.length)
+			.replace(/-+$/, "");
+		const newPodName = toDns1123Label(`${basePrefix || "ws"}${suffix}`);
+
+		logger.info(
+			"Upgrading workspace {workspaceId}: hasPvc={hasPvc}, oldPod={oldPodName}, newPod={newPodName}",
+			{ workspaceId: id, hasPvc, oldPodName, newPodName },
+		);
+
+		const pollInterval = process.env.NODE_ENV === "test" ? 1 : 5000;
+
+		if (hasPvc) {
+			// Recreate-style for RWO PVCs: delete old pod FIRST, wait for 404, then spawn new pod
+			Promise.resolve().then(async () => {
+				try {
+					logger.info(
+						"Upgrading workspace (recreate): Deleting old pod {podName} before spawning {newPodName}",
+						{ podName: oldPodName, newPodName },
 					);
-
-					// Annotate old pod
 					try {
-						const oldPodCurrent = await k8sContext.coreApi.readNamespacedPod({
+						await k8sContext.coreApi.deleteNamespacedPod({
 							name: oldPodName,
 							namespace: ns,
 						});
-						const currentAnn = oldPodCurrent.metadata?.annotations || {};
-						currentAnn["nogoo9/last-upgrade-error"] =
-							`Upgrade failed at ${new Date().toISOString()}: ${lastErrorDetails}`;
+					} catch (delErr) {
+						if (!isNotFound(delErr)) {
+							throw delErr;
+						}
+					}
 
-						const options = {
-							middleware: [
-								{
-									pre: (context: any) => {
-										context.setHeaderParam(
-											"Content-Type",
-											"application/strategic-merge-patch+json",
-										);
-										return new Observable(Promise.resolve(context));
-									},
-									post: (context: any) =>
-										new Observable(Promise.resolve(context)),
-								},
-							],
-						};
-						await k8sContext.coreApi.patchNamespacedPod(
-							{
+					// Poll until old pod is fully removed (404 NotFound) so RWO PVC detaches cleanly
+					let deleted = false;
+					for (let i = 0; i < 120; i++) {
+						try {
+							await k8sContext.coreApi.readNamespacedPod({
 								name: oldPodName,
 								namespace: ns,
-								body: {
-									metadata: {
-										annotations: currentAnn,
-									},
-								},
-							},
-							options,
-						);
-					} catch (patchErr) {
-						logger.warn(
-							"Failed to annotate old pod with upgrade failure: {error}",
-							{
-								error: patchErr,
-							},
+							});
+						} catch (readErr) {
+							if (isNotFound(readErr)) {
+								deleted = true;
+								break;
+							}
+							throw readErr;
+						}
+						await new Promise((resolve) => setTimeout(resolve, pollInterval));
+					}
+
+					if (!deleted) {
+						throw new Error(
+							`Timed out waiting for old pod "${oldPodName}" to terminate before RWO PVC recreate`,
 						);
 					}
 
-					// Delete new pod
 					logger.info(
-						"Upgrading workspace (side-by-side): Deleting failed new pod {podName}",
-						{
-							podName: newPodName,
-						},
+						"Upgrading workspace (recreate): Spawning new pod {podName}",
+						{ podName: newPodName },
 					);
-					await k8sContext.coreApi
-						.deleteNamespacedPod({
-							name: newPodName,
-							namespace: ns,
-						})
-						.catch(() => null);
-				} else {
-					logger.info(
-						"Upgrading workspace (side-by-side): New pod ready. Deleting old pod {podName}",
-						{
-							podName: oldPodName,
-						},
+					await createPodFromArgs(
+						k8sContext.coreApi,
+						ns,
+						newPodName,
+						parsedSpec,
 					);
-					await k8sContext.coreApi
-						.deleteNamespacedPod({
-							name: oldPodName,
-							namespace: ns,
-						})
-						.catch((err) => {
-							logger.error(
-								"Failed to delete old pod during upgrade cleanup: {error}",
-								{
-									error: err,
-								},
-							);
-						});
+				} catch (err) {
+					const errMsg = err instanceof Error ? err.message : String(err);
+					logger.error("Failed background recreate-style upgrade: {error}", {
+						error: errMsg,
+					});
+					await recordUpgradeErrorOnPod(k8sContext, ns, oldPodName, errMsg);
+				} finally {
+					inFlightSet.delete(upgradeKey);
 				}
-			} catch (err: any) {
-				logger.error("Error during side-by-side upgrade loop: {error}", {
-					error: err instanceof Error ? err.message : String(err),
-				});
-			}
-		});
-	}
+			});
+		} else {
+			// Side-by-side: Spawn new pod, wait for ready (fast-failing on terminal error), then delete old pod
+			Promise.resolve().then(async () => {
+				try {
+					logger.info(
+						"Upgrading workspace (side-by-side): Spawning new pod {podName}",
+						{ podName: newPodName },
+					);
+					await createPodFromArgs(
+						k8sContext.coreApi,
+						ns,
+						newPodName,
+						parsedSpec,
+					);
 
-	return { podName: newPodName };
+					let ready = false;
+					let lastErrorDetails = "Upgrade timed out waiting for pod readiness";
+					for (let i = 0; i < 120; i++) {
+						try {
+							const podStatus = await k8sContext.coreApi.readNamespacedPod({
+								name: newPodName,
+								namespace: ns,
+							});
+							if (isPodReady(podStatus)) {
+								ready = true;
+								break;
+							}
+							const failureReason = inspectPodFailure(podStatus);
+							if (failureReason) {
+								lastErrorDetails = failureReason;
+								break;
+							}
+							const containerStatuses = podStatus.status?.containerStatuses;
+							if (containerStatuses && containerStatuses.length > 0) {
+								const state = containerStatuses[0].state;
+								if (state?.waiting) {
+									lastErrorDetails = `${state.waiting.reason}: ${state.waiting.message}`;
+								} else if (state?.terminated) {
+									lastErrorDetails = `${state.terminated.reason}: ${state.terminated.message}`;
+								}
+							}
+						} catch (e) {
+							if (isNotFound(e)) {
+								lastErrorDetails =
+									"Upgraded pod was deleted before becoming ready";
+								break;
+							}
+							lastErrorDetails = e instanceof Error ? e.message : String(e);
+						}
+						await new Promise((resolve) => setTimeout(resolve, pollInterval));
+					}
+
+					if (!ready) {
+						logger.error(
+							"Failed background upgrade: new pod did not become ready. Details: {details}",
+							{ details: lastErrorDetails },
+						);
+						await recordUpgradeErrorOnPod(
+							k8sContext,
+							ns,
+							oldPodName,
+							lastErrorDetails,
+						);
+						logger.info(
+							"Upgrading workspace (side-by-side): Deleting failed new pod {podName}",
+							{ podName: newPodName },
+						);
+						await deletePodIgnoringNotFound(k8sContext, ns, newPodName);
+					} else {
+						logger.info(
+							"Upgrading workspace (side-by-side): New pod ready. Deleting old pod {podName}",
+							{ podName: oldPodName },
+						);
+						await deletePodIgnoringNotFound(k8sContext, ns, oldPodName);
+					}
+				} catch (err) {
+					const errMsg = err instanceof Error ? err.message : String(err);
+					logger.error("Error during side-by-side upgrade loop: {error}", {
+						error: errMsg,
+					});
+					await recordUpgradeErrorOnPod(k8sContext, ns, oldPodName, errMsg);
+				} finally {
+					inFlightSet.delete(upgradeKey);
+				}
+			});
+		}
+
+		return { podName: newPodName };
+	} catch (err) {
+		inFlightSet.delete(upgradeKey);
+		throw err;
+	}
 }
 
-export { reconcileUpgradingWorkspaces } from "./upgrade-reconciler.js";
+export {
+	reconcileStartupWorkspaces,
+	reconcileUpgradingWorkspaces,
+} from "./upgrade-reconciler.js";

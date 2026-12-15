@@ -5,6 +5,9 @@ export {
 	computeTokenCookieTtl,
 	formatClearCookie,
 	formatCookie,
+	isFastifyResolvedRequest,
+	isTrustedProxyRemoteAddress,
+	isTrustedProxyRequest,
 	resolveCookieSecure,
 } from "./cookies.js";
 export {

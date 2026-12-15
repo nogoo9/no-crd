@@ -12,9 +12,13 @@ import type {
 	WorkspacePreviewModalProps,
 } from "~/ui/types.js";
 import {
+	appendQueryParam,
+	buildWorkspaceRouteUrl,
 	decodeJwt,
 	generateRandomString,
 	getValueByJsonPath,
+	getWorkspaceIframeSandbox,
+	isNoAuthWorkspace,
 	jsonToYaml,
 } from "~/ui/utils.js";
 
@@ -928,7 +932,7 @@ export function EventsViewModal({
 							? events
 									.map(
 										(ev: any) =>
-											`[${ev.lastTimestamp || ev.firstTimestamp}] ${ev.type} - ${ev.reason}: ${ev.message}`,
+											`[${ev.timestamp || ev.lastTimestamp || ev.firstTimestamp || "unknown"}] ${ev.type} - ${ev.reason}: ${ev.message}`,
 									)
 									.join("\n")
 							: events}
@@ -1173,12 +1177,20 @@ export function WorkspacePreviewModal({
 	const [isHeaderOpen, setIsHeaderOpen] = useState(true);
 	const [refreshKey, setRefreshKey] = useState(0);
 
-	const tokenQuery = activeToken
-		? `?token=${encodeURIComponent(activeToken)}`
-		: "";
-	const cleanPath = path.startsWith("/") ? path : `/${path}`;
-	const targetUrl = `${basePath}/route/${workspace.id}${cleanPath}${tokenQuery}`;
-	const tabUrl = `${basePath}/route/${workspace.id}${cleanPath}`;
+	const effectivePath =
+		path && path !== "/"
+			? path
+			: workspace.previewPath || path || workspace.workspacePath || "/";
+	const tabUrl = buildWorkspaceRouteUrl(basePath, workspace.id, effectivePath);
+	const isNoAuth = isNoAuthWorkspace(workspace);
+	const targetUrl =
+		!isNoAuth && activeToken
+			? appendQueryParam(tabUrl, "token", activeToken)
+			: tabUrl;
+	const previewSandbox = getWorkspaceIframeSandbox(workspace, {
+		isPreviewModal: true,
+		previewType: type,
+	});
 
 	const handleRefresh = () => {
 		setRefreshKey((prev) => prev + 1);
@@ -1357,7 +1369,7 @@ export function WorkspacePreviewModal({
 						key={refreshKey}
 						src={targetUrl}
 						className="w-full h-full border-none absolute inset-0 bg-white"
-						sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+						sandbox={previewSandbox}
 						title={`Preview frame of ${workspace.id}`}
 					/>
 				</div>

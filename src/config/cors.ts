@@ -16,7 +16,7 @@ export const corsSchema = {
 	methods: {
 		cli: "--cors-methods",
 		env: ["CORS_ALLOWED_METHODS", "CORS_METHODS"],
-		defaultVal: "GET, POST, OPTIONS",
+		defaultVal: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
 		allowed: "String",
 		description: "CORS Allowed Methods header.",
 		get value(): string {
@@ -67,7 +67,12 @@ export const corsSchema = {
 		description: "Custom CORS Access-Control-Max-Age header in seconds.",
 		get value(): number | undefined {
 			const val = getEnv(this.env);
-			return val ? Number(val) : undefined;
+			if (val === undefined) return undefined;
+			const parsed = Number(val);
+			if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+				return undefined;
+			}
+			return parsed;
 		},
 	} satisfies SchemaItem<number | undefined>,
 };
