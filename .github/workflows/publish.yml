@@ -5,6 +5,8 @@ on:
     tags:
       - "v*"
 
+permissions: {}
+
 jobs:
   publish-npm:
     runs-on: ubuntu-latest
@@ -23,7 +25,7 @@ jobs:
           bun-version-file: .prototools
 
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
       - name: Lint
         run: bun run lint
@@ -57,7 +59,10 @@ jobs:
 
       - name: Install mcp-publisher
         run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+          curl -fsSLO "https://github.com/modelcontextprotocol/registry/releases/download/v1.0.0/mcp-publisher_1.0.0_linux_amd64.tar.gz"
+          echo "0bf0b70f18aa5f74d82fe9dfc041dbf6cec4f4c6208063ced863c1796681b990  mcp-publisher_1.0.0_linux_amd64.tar.gz" | sha256sum -c -
+          tar -xzf mcp-publisher_1.0.0_linux_amd64.tar.gz mcp-publisher
+          rm -f mcp-publisher_1.0.0_linux_amd64.tar.gz
 
       - name: Sync version from tag into server.json
         run: |

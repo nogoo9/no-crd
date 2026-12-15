@@ -11,7 +11,16 @@ import type {
 	TokenSettingsModalProps,
 	WorkspacePreviewModalProps,
 } from "~/ui/types.js";
-import { decodeJwt, generateRandomString, jsonToYaml } from "~/ui/utils.js";
+import {
+	appendQueryParam,
+	buildWorkspaceRouteUrl,
+	decodeJwt,
+	generateRandomString,
+	getValueByJsonPath,
+	getWorkspaceIframeSandbox,
+	isNoAuthWorkspace,
+	jsonToYaml,
+} from "~/ui/utils.js";
 
 export function TokenSettingsModal({
 	activeToken,
@@ -923,7 +932,7 @@ export function EventsViewModal({
 							? events
 									.map(
 										(ev: any) =>
-											`[${ev.lastTimestamp || ev.firstTimestamp}] ${ev.type} - ${ev.reason}: ${ev.message}`,
+											`[${ev.timestamp || ev.lastTimestamp || ev.firstTimestamp || "unknown"}] ${ev.type} - ${ev.reason}: ${ev.message}`,
 									)
 									.join("\n")
 							: events}
@@ -950,6 +959,23 @@ export function SystemInfoModal({
 	onClose,
 }: SystemInfoModalProps) {
 	const decoded = activeToken ? decodeJwt(activeToken) : null;
+	const oauthCfg =
+		(typeof window !== "undefined" && (window as any).__NOCR_OAUTH_CONFIG__) ||
+		{};
+	const subPath = oauthCfg.subJsonPath || "$.sub";
+	const rolesPath = oauthCfg.rolesJsonPath || "$.realm_access.roles";
+	const scopePath = oauthCfg.scopeJsonPath || "$.scope";
+	const extractedSub = decoded
+		? (getValueByJsonPath(decoded, subPath) ?? decoded.sub ?? "N/A")
+		: "N/A";
+	const extractedRoles = decoded
+		? (getValueByJsonPath(decoded, rolesPath) ??
+			(rolesPath === "$.realm_access.roles" ? decoded.roles : undefined))
+		: undefined;
+	const extractedScopes = decoded
+		? (getValueByJsonPath(decoded, scopePath) ??
+			(scopePath === "$.scope" ? decoded.scp : undefined))
+		: undefined;
 	const clientName = "nogoo9-pod-manager";
 	const clientVersion = "0.8.1";
 
@@ -1086,7 +1112,7 @@ export function SystemInfoModal({
 										Subject (ID):
 									</span>
 									<span className="col-span-2 text-[var(--ink)] break-all">
-										{decoded.sub || decoded.custom_user_id || "N/A"}
+										{String(extractedSub)}
 									</span>
 								</div>
 								<div className="grid grid-cols-3 gap-2 border-b border-[var(--line)] pb-2">
@@ -1100,12 +1126,10 @@ export function SystemInfoModal({
 										Roles / Scopes:
 									</span>
 									<span className="col-span-2 text-[var(--ink)] whitespace-pre-wrap break-all">
-										{JSON.stringify(
-											decoded.custom_roles ||
-												decoded.roles ||
-												decoded.scope ||
-												"N/A",
-										)}
+										{JSON.stringify({
+											roles: extractedRoles ?? [],
+											scopes: extractedScopes ?? "",
+										})}
 									</span>
 								</div>
 								<div className="grid grid-cols-3 gap-2 pb-1">
@@ -1153,12 +1177,20 @@ export function WorkspacePreviewModal({
 	const [isHeaderOpen, setIsHeaderOpen] = useState(true);
 	const [refreshKey, setRefreshKey] = useState(0);
 
-	const tokenQuery = activeToken
-		? `?token=${encodeURIComponent(activeToken)}`
-		: "";
-	const cleanPath = path.startsWith("/") ? path : `/${path}`;
-	const targetUrl = `${basePath}/route/${workspace.id}${cleanPath}${tokenQuery}`;
-	const tabUrl = `${basePath}/route/${workspace.id}${cleanPath}`;
+	const effectivePath =
+		path && path !== "/"
+			? path
+			: workspace.previewPath || path || workspace.workspacePath || "/";
+	const tabUrl = buildWorkspaceRouteUrl(basePath, workspace.id, effectivePath);
+	const isNoAuth = isNoAuthWorkspace(workspace);
+	const targetUrl =
+		!isNoAuth && activeToken
+			? appendQueryParam(tabUrl, "token", activeToken)
+			: tabUrl;
+	const previewSandbox = getWorkspaceIframeSandbox(workspace, {
+		isPreviewModal: true,
+		previewType: type,
+	});
 
 	const handleRefresh = () => {
 		setRefreshKey((prev) => prev + 1);
@@ -1337,7 +1369,7 @@ export function WorkspacePreviewModal({
 						key={refreshKey}
 						src={targetUrl}
 						className="w-full h-full border-none absolute inset-0 bg-white"
-						sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+						sandbox={previewSandbox}
 						title={`Preview frame of ${workspace.id}`}
 					/>
 				</div>

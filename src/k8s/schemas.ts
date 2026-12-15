@@ -119,10 +119,10 @@ export const Container = z
 		ports: z
 			.array(
 				z.object({
-					containerPort: z.number().int(),
+					containerPort: z.number().int().min(1).max(65535),
 					name: z.string().optional(),
 					protocol: z.enum(["TCP", "UDP", "SCTP"]).optional(),
-					hostPort: z.number().int().optional(),
+					hostPort: z.number().int().min(1).max(65535).optional(),
 					hostIP: z.string().optional(),
 				}),
 			)
@@ -501,3 +501,51 @@ export const PodSpecSchema = z
 	.passthrough();
 
 export type PodCreateArgs = z.infer<typeof PodSpecSchema>;
+
+/**
+ * Asserts that a validated PodSpec does not enable host-level or cluster-privileged
+ * settings (`hostNetwork`, `hostPID`, `hostIPC`, `serviceAccountName`,
+ * `automountServiceAccountToken`, `nodeName`, `privileged` containers, or `hostPath` volumes)
+ * when submitted or overridden by non-admin callers.
+ */
+export function assertSafeNonAdminPodSpec(spec: PodCreateArgs): void {
+	if (spec.hostNetwork === true) {
+		throw new Error("Forbidden: Non-admin users cannot set hostNetwork=true");
+	}
+	if (spec.hostPID === true) {
+		throw new Error("Forbidden: Non-admin users cannot set hostPID=true");
+	}
+	if (spec.hostIPC === true) {
+		throw new Error("Forbidden: Non-admin users cannot set hostIPC=true");
+	}
+	if (spec.serviceAccountName !== undefined) {
+		throw new Error(
+			"Forbidden: Non-admin users cannot specify serviceAccountName",
+		);
+	}
+	if (spec.automountServiceAccountToken === true) {
+		throw new Error(
+			"Forbidden: Non-admin users cannot set automountServiceAccountToken=true",
+		);
+	}
+	if (spec.nodeName !== undefined) {
+		throw new Error("Forbidden: Non-admin users cannot specify nodeName");
+	}
+	for (const container of [
+		...(spec.containers ?? []),
+		...(spec.initContainers ?? []),
+	]) {
+		if (container.securityContext?.privileged === true) {
+			throw new Error(
+				`Forbidden: Non-admin users cannot run privileged container "${container.name}"`,
+			);
+		}
+	}
+	for (const volume of spec.volumes ?? []) {
+		if (volume.hostPath !== undefined) {
+			throw new Error(
+				`Forbidden: Non-admin users cannot mount hostPath volume "${volume.name}"`,
+			);
+		}
+	}
+}

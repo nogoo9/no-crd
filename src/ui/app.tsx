@@ -1,5 +1,11 @@
 import { App as McpApp } from "@modelcontextprotocol/ext-apps";
-import React, { useEffect, useRef, useState, useTransition } from "react";
+import React, {
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
+	useTransition,
+} from "react";
 import { createRoot } from "react-dom/client";
 
 import {
@@ -12,21 +18,26 @@ import {
 	TokenSettingsModal,
 	WorkspacePreviewModal,
 } from "~/ui/components/Modals.js";
-import { MeowEasterEgg, TweaksWidgetPanel } from "~/ui/components/TweaksPanel.js";
+import {
+	MeowEasterEgg,
+	TweaksWidgetPanel,
+} from "~/ui/components/TweaksPanel.js";
 import { WorkspaceCard } from "~/ui/components/WorkspaceCard.js";
 import { WorkspaceConsoleView } from "~/ui/components/WorkspaceConsoleView.js";
-import { AppProvider } from "~/ui/context/AppContext.js";
-import { initHttpFallback, callServerToolFallback, lastHttpFallbackError } from "~/ui/fallback.js";
+import { useMcpClient } from "~/ui/hooks/useMcpClient.js";
+import {
+	type OAuthConfig,
+	useOidcAuth,
+	usePostLoginRedirect,
+} from "~/ui/hooks/useOidcAuth.js";
 import { I } from "~/ui/icons.js";
 import type { Capabilities, Template, Toast, Workspace } from "~/ui/types.js";
 import {
 	applyThemeStyles,
 	checkTemplateAccess,
 	decodeJwt,
-	generateChallenge,
-	generateRandomString,
+	extractToolError,
 	getValueByJsonPath,
-	isSafeRedirectUri,
 } from "~/ui/utils.js";
 
 // Initialize the MCP App client bridge
@@ -46,17 +57,77 @@ const basePath =
 				}
 				return path;
 			})();
-const oauthConfig = (window as any).__NOCR_OAUTH_CONFIG__ || {};
+const oauthConfig: OAuthConfig = (window as any).__NOCR_OAUTH_CONFIG__ || {};
 const uiConfig = (window as any).__NOCR_UI_CONFIG__ || {
 	title: "nogoo9 / no-crd",
 	subtitle: "Model Context Protocol Kubernetes Pod Manager",
 };
 
+function ToastContainer({ toasts }: { toasts: Toast[] }) {
+	return (
+		<div
+			id="toast-container"
+			className="fixed bottom-6 right-6 z-50 flex flex-col gap-3 pointer-events-none max-w-sm w-full"
+		>
+			{toasts.map((t) => (
+				<div
+					key={t.id}
+					className={`toast-item toast-${t.type} p-4 rounded-xl border flex items-start gap-3 shadow-lg bg-[var(--card)] border-[var(--line)]`}
+				>
+					<span
+						className={
+							t.type === "success"
+								? "p-1 rounded-md bg-emerald-500/10 text-emerald-500"
+								: "p-1 rounded-md bg-red-500/10 text-red-500"
+						}
+					>
+						{t.type === "success" ? (
+							<svg
+								className="w-4 h-4"
+								fill="none"
+								viewBox="0 0 24 24"
+								stroke="currentColor"
+							>
+								<path
+									strokeLinecap="round"
+									strokeLinejoin="round"
+									strokeWidth="2.5"
+									d="M5 13l4 4L19 7"
+								/>
+							</svg>
+						) : (
+							<svg
+								className="w-4 h-4"
+								fill="none"
+								viewBox="0 0 24 24"
+								stroke="currentColor"
+							>
+								<path
+									strokeLinecap="round"
+									strokeLinejoin="round"
+									strokeWidth="2"
+									d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+								/>
+							</svg>
+						)}
+					</span>
+					<div className="flex-1 text-left">
+						<p className="text-xs font-bold text-[var(--ink)]">
+							{t.type === "success" ? "Success" : "Error"}
+						</p>
+						<p className="text-[11px] text-[var(--ink-2)] mt-0.5 leading-normal">
+							{t.message}
+						</p>
+					</div>
+				</div>
+			))}
+		</div>
+	);
+}
+
 // React App Root
 function Dashboard() {
 	// States
-	const [isInitialized, setIsInitialized] = useState(false);
-	const [connectionError, setConnectionError] = useState("");
 	const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
 	const [templates, setTemplates] = useState<Template[]>([]);
 	const [namespace, setNamespace] = useState("nogoo9");
@@ -67,20 +138,15 @@ function Dashboard() {
 		isAdmin: false,
 		version: "",
 	});
-	const [activeToken, setActiveToken] = useState("");
 	const [toasts, setToasts] = useState<Toast[]>([]);
-	const [isSessionExpiringSoon, setIsSessionExpiringSoon] = useState(false);
-	const [hasRefreshCookie, setHasRefreshCookie] = useState(() => {
-		return localStorage.getItem("nocr_no_refresh") !== "true";
-	});
-	const [workspaceOpenMode, setWorkspaceOpenMode] = useState<"tab" | "inline">(() => {
-		const noRefresh = localStorage.getItem("nocr_no_refresh") === "true";
-		if (noRefresh) return "inline";
-		return (localStorage.getItem("nocr_workspace_mode") as "tab" | "inline") || "tab";
-	});
-	const [isAutoRefresh, setIsAutoRefresh] = useState(() => {
-		return localStorage.getItem("nocr_auto_refresh") !== "false";
-	});
+	const [workspaceOpenMode, setWorkspaceOpenMode] = useState<"tab" | "inline">(
+		() => {
+			return (
+				(localStorage.getItem("nocr_workspace_mode") as "tab" | "inline") ||
+				"tab"
+			);
+		},
+	);
 	const [mcpRefreshInterval, setMcpRefreshInterval] = useState<number>(() => {
 		const saved = localStorage.getItem("nocr_mcp_refresh_interval");
 		if (saved !== null) {
@@ -92,70 +158,14 @@ function Dashboard() {
 
 	const [showProfileMenu, setShowProfileMenu] = useState(false);
 	const [isRefreshingState, setIsRefreshingState] = useState(false);
-	const isAuthRequired = !!(oauthConfig.discoveryUrl && oauthConfig.clientId);
-	const canConnect = !isAuthRequired || !!activeToken;
-
-	// Initialize the connection handshake (with HTTP fallback for direct browser context)
-	useEffect(() => {
-		if (!canConnect) return;
-
-		let isMounted = true;
-		const init = async () => {
-			try {
-				console.log("Connecting to MCP Host bridge...");
-				await app.connect();
-				console.log("Connected to MCP Host successfully!");
-				if (isMounted) setIsInitialized(true);
-			} catch (err) {
-				console.warn("Connection to MCP Host failed, trying HTTP fallback...", err);
-				const fallbackSuccess = await initHttpFallback(activeToken, () => {
-					localStorage.removeItem("nocr_token");
-					if (isMounted) setActiveToken("");
-				});
-				if (fallbackSuccess) {
-					app.callServerTool = async (params: any) => {
-						const currentToken =
-							localStorage.getItem("nocr_token") || activeToken || "";
-						if (isAuthRequired && !currentToken) {
-							triggerToast(
-								"Authentication required: Please sign in to perform this action.",
-								"error",
-							);
-							return {
-								isError: true,
-								error:
-									"Authentication required: Please sign in to perform this action.",
-							};
-						}
-						return callServerToolFallback(
-							params.name,
-							params.arguments,
-							currentToken,
-							(t) => {
-								if (isMounted) setActiveToken(t);
-							},
-						);
-					};
-					console.log("HTTP fallback initialized successfully!");
-					if (isMounted) setIsInitialized(true);
-				} else {
-					const errorMsg = `Failed to connect to MCP Host client: ${err}${
-						lastHttpFallbackError ? ` (HTTP Fallback: ${lastHttpFallbackError})` : ""
-					}`;
-					console.error(errorMsg);
-					if (isMounted) setConnectionError(errorMsg);
-				}
-			}
-		};
-		void init();
-		return () => {
-			isMounted = false;
-		};
-	}, [canConnect, activeToken]);
 
 	// App Views & Nav States
-	const [activeConsoleWsId, setActiveConsoleWsId] = useState<string | null>(null);
-	const [selectedTemplate, setSelectedTemplate] = useState<Template | null>(null);
+	const [activeConsoleWsId, setActiveConsoleWsId] = useState<string | null>(
+		null,
+	);
+	const [selectedTemplate, setSelectedTemplate] = useState<Template | null>(
+		null,
+	);
 	const [isCreatingTemplate, setIsCreatingTemplate] = useState(false);
 	const [activeTmplSpec, setActiveTmplSpec] = useState<Template | null>(null);
 	const [activeLogsWs, setActiveLogsWs] = useState<Workspace | null>(null);
@@ -170,14 +180,22 @@ function Dashboard() {
 	const [isMeowActive, setIsMeowActive] = useState(false);
 
 	// Theme states
-	const [theme, setTheme] = useState(() => localStorage.getItem("nocr_theme") || "dark");
-	const [customTheme, setCustomTheme] = useState(() => localStorage.getItem("nocr_custom_theme") || "default");
-	const [availableThemes, setAvailableThemes] = useState<Array<{ id: string; name: string }>>([
-		{ id: "default", name: "Default (System)" },
-	]);
+	const [theme, setTheme] = useState(
+		() => localStorage.getItem("nocr_theme") || "dark",
+	);
+	const [customTheme, setCustomTheme] = useState(
+		() => localStorage.getItem("nocr_custom_theme") || "default",
+	);
+	const [availableThemes, setAvailableThemes] = useState<
+		Array<{ id: string; name: string }>
+	>([{ id: "default", name: "Default (System)" }]);
 
-	const [density, setDensity] = useState(() => localStorage.getItem("nocr_density") || "comfortable");
-	const [accentColor, setAccentColor] = useState(() => localStorage.getItem("nocr_accent") || "#c96442");
+	const [density, setDensity] = useState(
+		() => localStorage.getItem("nocr_density") || "comfortable",
+	);
+	const [accentColor, setAccentColor] = useState(
+		() => localStorage.getItem("nocr_accent") || "#c96442",
+	);
 
 	// Active Preview State
 	const [previewModalConfig, setPreviewModalConfig] = useState<{
@@ -188,61 +206,21 @@ function Dashboard() {
 
 	const [, startTransition] = useTransition();
 
-	const triggerToast = (message: string, type: "success" | "error" = "success") => {
-		const id = Math.random().toString(36).substring(2, 9);
-		setToasts((prev) => [...prev, { id, message, type }]);
-		setTimeout(() => {
-			setToasts((prev) => prev.filter((t) => t.id !== id));
-		}, 4000);
-	};
+	const triggerToast = useCallback(
+		(message: string, type: "success" | "error" = "success") => {
+			const id = Math.random().toString(36).substring(2, 9);
+			setToasts((prev) => [...prev, { id, message, type }]);
+			setTimeout(() => {
+				setToasts((prev) => prev.filter((t) => t.id !== id));
+			}, 4000);
+		},
+		[],
+	);
 
-	// PKCE OAuth Login flow helper
-	const handleLogin = async () => {
-		try {
-			const verifier = generateRandomString(64);
-			const challenge = await generateChallenge(verifier);
-			sessionStorage.setItem("nocr_code_verifier", verifier);
+	const resetConnectionRef = useRef<() => void>(() => {});
 
-			const redirectUri = `${window.location.origin}${basePath}/ui`;
-
-			let authEndpoint = oauthConfig.authorizationUrl;
-			if ((!authEndpoint || authEndpoint.includes(".svc.cluster.local")) && oauthConfig.discoveryUrl) {
-				authEndpoint = oauthConfig.discoveryUrl.replace(
-					/\/\.well-known\/openid-configuration$/,
-					"/protocol/openid-connect/auth",
-				);
-			}
-
-			const authUrl = new URL(authEndpoint);
-			authUrl.searchParams.set("client_id", oauthConfig.clientId);
-			authUrl.searchParams.set("response_type", "code");
-			authUrl.searchParams.set("redirect_uri", redirectUri);
-			authUrl.searchParams.set("code_challenge", challenge);
-			authUrl.searchParams.set("code_challenge_method", "S256");
-
-			const scopeStr = Array.isArray(oauthConfig.scopes)
-				? oauthConfig.scopes.join(" ")
-				: oauthConfig.scope || "openid profile email offline_access mcp:read mcp:write";
-			authUrl.searchParams.set("scope", scopeStr);
-
-			window.location.href = authUrl.toString();
-		} catch (err) {
-			triggerToast(`OAuth initialization failed: ${err}`, "error");
-		}
-	};
-
-	const handleLogout = () => {
-		void (async () => {
-			try {
-				await fetch(`${basePath}/logout`, { method: "POST" });
-				await fetch(`${basePath}/mcp/logout`, { method: "POST" });
-			} catch (_) {}
-		})();
-		localStorage.removeItem("nocr_token");
-		sessionStorage.removeItem("nocr_code_verifier");
-		setIsAutoRefresh(false);
-		localStorage.setItem("nocr_auto_refresh", "false");
-		setActiveToken("");
+	const handleSessionCleared = useCallback(() => {
+		resetConnectionRef.current();
 		setWorkspaces([]);
 		setTemplates([]);
 		setCapabilities({
@@ -252,110 +230,52 @@ function Dashboard() {
 			isAdmin: false,
 			version: "",
 		});
-		triggerToast("Logged out successfully");
-	};
-
-	// Read token from storage or handle PKCE auth code callback on mount
-	useEffect(() => {
-		const savedToken = localStorage.getItem("nocr_token");
-		if (savedToken) {
-			setActiveToken(savedToken);
-		}
-
-		const params = new URLSearchParams(window.location.search);
-		const code = params.get("code");
-		if (code) {
-			const verifier = sessionStorage.getItem("nocr_code_verifier");
-			if (verifier) {
-				const exchangeCode = async () => {
-					try {
-						const redirectUri = `${window.location.origin}${basePath}/ui`;
-						const body = new URLSearchParams({
-							grant_type: "authorization_code",
-							client_id: oauthConfig.clientId,
-							code,
-							redirect_uri: redirectUri,
-							code_verifier: verifier,
-						});
-
-						let tokenEndpoint = oauthConfig.tokenUrl;
-						if ((!tokenEndpoint || tokenEndpoint.includes(".svc.cluster.local")) && oauthConfig.discoveryUrl) {
-							tokenEndpoint = oauthConfig.discoveryUrl.replace(
-								/\/\.well-known\/openid-configuration$/,
-								"/protocol/openid-connect/token",
-							);
-						}
-
-						const resp = await fetch(tokenEndpoint, {
-							method: "POST",
-							headers: { "Content-Type": "application/x-www-form-urlencoded" },
-							body: body.toString(),
-						});
-
-						if (resp.ok) {
-							const data = await resp.json();
-							const token = data.id_token || data.access_token;
-							if (token) {
-								localStorage.setItem("nocr_token", token);
-								setActiveToken(token);
-								setIsAutoRefresh(true);
-								localStorage.setItem("nocr_auto_refresh", "true");
-								sessionStorage.removeItem("nocr_code_verifier");
-								const cleanUrl = new URL(window.location.href);
-								cleanUrl.searchParams.delete("code");
-								cleanUrl.searchParams.delete("session_state");
-								cleanUrl.searchParams.delete("iss");
-								window.history.replaceState({}, "", cleanUrl.toString());
-								triggerToast("Logged in via Single Sign-On (SSO)!");
-							}
-						} else {
-							triggerToast(`Token exchange failed: ${resp.statusText}`, "error");
-						}
-					} catch (e) {
-						triggerToast(`SSO Token exchange error: ${e}`, "error");
-					}
-				};
-				void exchangeCode();
-			}
-		}
 	}, []);
 
-	// Proactive OIDC Refresh Token Watcher
-	useEffect(() => {
-		if (!activeToken) {
-			setIsSessionExpiringSoon(false);
-			return;
-		}
+	const {
+		activeToken,
+		setActiveToken,
+		setManualToken,
+		clearToken,
+		isExchangingCode,
+		isAuthRequired,
+		isAutoRefresh,
+		updateAutoRefresh,
+		isSessionExpiringSoon,
+		handleLogin,
+		handleLogout,
+	} = useOidcAuth({
+		oauthConfig,
+		basePath,
+		onToast: triggerToast,
+		onSessionCleared: handleSessionCleared,
+	});
 
-		const payload = decodeJwt(activeToken);
-		if (!payload || !payload.exp) {
-			setIsSessionExpiringSoon(false);
-			return;
-		}
+	const {
+		isInitialized,
+		connectionError,
+		canConnect,
+		resetConnection,
+	} = useMcpClient({
+		mcpApp: app,
+		activeToken,
+		isAuthRequired,
+		basePath,
+		onUpdateToken: setActiveToken,
+		onClearToken: clearToken,
+		onAuthErrorToast: (msg) => triggerToast(msg, "error"),
+	});
+	resetConnectionRef.current = resetConnection;
 
-		const checkExpiry = () => {
-			const nowSeconds = Math.floor(Date.now() / 1000);
-			const timeRemaining = payload.exp - nowSeconds;
-			if (timeRemaining <= 0) {
-				setIsSessionExpiringSoon(false);
-				if (!isAutoRefresh) {
-					localStorage.removeItem("nocr_token");
-					setActiveToken("");
-					triggerToast("Session expired. Please re-authenticate.", "error");
-				} else {
-					void handleLogin();
-				}
-			} else if (timeRemaining <= 300) {
-				setIsSessionExpiringSoon(true);
-			} else {
-				setIsSessionExpiringSoon(false);
-			}
-		};
-
-		checkExpiry();
-		const intervalId = setInterval(checkExpiry, 10000);
-		return () => clearInterval(intervalId);
-	}, [activeToken, isAutoRefresh]);
+	usePostLoginRedirect({
+		isInitialized,
+		isExchangingCode,
+		isAuthRequired,
+		activeToken,
+		basePath,
+		onClearToken: clearToken,
+		onToast: triggerToast,
+	});
 
 	// Fetch themes list on load
 	useEffect(() => {
@@ -390,9 +310,10 @@ function Dashboard() {
 
 		const loadThemeCss = async () => {
 			try {
-				let res = await fetch(`${basePath}/api/themes/${customTheme}`);
+				const encodedTheme = encodeURIComponent(customTheme);
+				let res = await fetch(`${basePath}/api/themes/${encodedTheme}`);
 				if (!res.ok) {
-					res = await fetch(`${basePath}/api/v1/themes/${customTheme}`);
+					res = await fetch(`${basePath}/api/v1/themes/${encodedTheme}`);
 				}
 				if (res.ok) {
 					const cssText = await res.text();
@@ -410,16 +331,19 @@ function Dashboard() {
 	}, [customTheme, theme, density, accentColor]);
 
 	// Fetch data from MCP Server
-	const refreshData = async () => {
+	const refreshData = useCallback(async () => {
 		if (!isInitialized) return;
 		try {
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
-
 			const capRes = await app.callServerTool({
 				name: "get_capabilities",
-				arguments: { jwtPayload },
+				arguments: {},
 			});
-			if (capRes && !capRes.isError && capRes.structuredContent) {
+			if (capRes?.isError) {
+				triggerToast(
+					extractToolError(capRes, "Failed to fetch capabilities"),
+					"error",
+				);
+			} else if (capRes?.structuredContent) {
 				const content = capRes.structuredContent as any;
 				setCapabilities({
 					enabledTools: content.enabledTools || [],
@@ -430,27 +354,46 @@ function Dashboard() {
 				});
 			}
 
+			let activeNs = namespace;
 			const nsRes = await app.callServerTool({
 				name: "current_namespace",
 				arguments: {},
 			});
-			if (nsRes && !nsRes.isError && nsRes.structuredContent) {
-				setNamespace((nsRes.structuredContent as any).namespace || "default");
+			if (nsRes?.isError) {
+				triggerToast(
+					extractToolError(nsRes, "Failed to resolve namespace"),
+					"error",
+				);
+			} else if (nsRes?.structuredContent) {
+				activeNs = (nsRes.structuredContent as any).namespace || "nogoo9";
+				if (activeNs !== namespace) {
+					setNamespace(activeNs);
+				}
 			}
 
 			const tmplRes = await app.callServerTool({
 				name: "list_templates",
-				arguments: { namespace, jwtPayload },
+				arguments: { namespace: activeNs },
 			});
-			if (tmplRes && !tmplRes.isError && tmplRes.structuredContent) {
+			if (tmplRes?.isError) {
+				triggerToast(
+					extractToolError(tmplRes, "Failed to list templates"),
+					"error",
+				);
+			} else if (tmplRes?.structuredContent) {
 				setTemplates((tmplRes.structuredContent as any).templates || []);
 			}
 
 			const wsRes = await app.callServerTool({
 				name: "list_workspaces",
-				arguments: { namespace, jwtPayload },
+				arguments: { namespace: activeNs },
 			});
-			if (wsRes && !wsRes.isError && wsRes.structuredContent) {
+			if (wsRes?.isError) {
+				triggerToast(
+					extractToolError(wsRes, "Failed to list workspaces"),
+					"error",
+				);
+			} else if (wsRes?.structuredContent) {
 				const wsList = (wsRes.structuredContent as any).workspaces || [];
 				const fullWorkspaces = await Promise.all(
 					wsList.map(async (ws: any) => {
@@ -458,7 +401,7 @@ function Dashboard() {
 							try {
 								const detail = await app.callServerTool({
 									name: "get_workspace",
-									arguments: { id: ws.id, namespace, jwtPayload },
+									arguments: { id: ws.id, namespace: activeNs },
 								});
 								if (detail && !detail.isError && detail.structuredContent) {
 									return detail.structuredContent as any;
@@ -469,12 +412,12 @@ function Dashboard() {
 						}
 						return {
 							...ws,
-							workspacePath: "/",
-							workspaceType: "html",
-							previewPath: "",
-							previewType: "",
-							podIP: "",
-							port: "",
+							workspacePath: ws.workspacePath || "/",
+							workspaceType: ws.workspaceType || "html",
+							previewPath: ws.previewPath || "",
+							previewType: ws.previewType || "",
+							podIP: ws.podIP || "",
+							port: ws.port || "",
 							apis: ws.apis || [],
 						};
 					}),
@@ -484,14 +427,14 @@ function Dashboard() {
 		} catch (err) {
 			triggerToast(err instanceof Error ? err.message : String(err), "error");
 		}
-	};
+	}, [isInitialized, namespace, triggerToast]);
 
 	useEffect(() => {
 		if (!isInitialized) return;
 		startTransition(() => {
-			refreshData();
+			void refreshData();
 		});
-	}, [isInitialized, namespace]);
+	}, [isInitialized]);
 
 	// Auto-Refresh Effect
 	const refreshDataRef = useRef(refreshData);
@@ -520,7 +463,6 @@ function Dashboard() {
 		try {
 			triggerToast(`Spawning sandbox "${id}"...`);
 			setSelectedTemplate(null);
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "spawn_workspace",
 				arguments: {
@@ -530,13 +472,14 @@ function Dashboard() {
 					userSub: userSub || undefined,
 					namespace,
 					context: contextVars,
-					jwtPayload,
 				},
 			});
 
 			if (res && res.isError) {
-				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Spawn failed";
-				triggerToast(`Failed to spawn: ${errMsg}`, "error");
+				triggerToast(
+					`Failed to spawn: ${extractToolError(res, "Spawn failed")}`,
+					"error",
+				);
 			} else {
 				triggerToast(`Successfully spawned workspace ${id}`);
 				await refreshData();
@@ -549,14 +492,15 @@ function Dashboard() {
 	const stopWorkspace = async (id: string) => {
 		try {
 			triggerToast(`Stopping workspace "${id}"...`);
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "stop_workspace",
-				arguments: { id, namespace, jwtPayload },
+				arguments: { id, namespace },
 			});
 			if (res && res.isError) {
-				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Stop failed";
-				triggerToast(`Failed to stop: ${errMsg}`, "error");
+				triggerToast(
+					`Failed to stop: ${extractToolError(res, "Stop failed")}`,
+					"error",
+				);
 			} else {
 				triggerToast(`Stopped workspace ${id}`);
 				await refreshData();
@@ -569,14 +513,15 @@ function Dashboard() {
 	const upgradeWorkspace = async (id: string) => {
 		try {
 			triggerToast(`Initiating background upgrade for workspace "${id}"...`);
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "upgrade_workspace",
-				arguments: { id, namespace, jwtPayload },
+				arguments: { id, namespace },
 			});
 			if (res && res.isError) {
-				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Upgrade failed";
-				triggerToast(`Failed to upgrade: ${errMsg}`, "error");
+				triggerToast(
+					`Failed to upgrade: ${extractToolError(res, "Upgrade failed")}`,
+					"error",
+				);
 			} else {
 				triggerToast(`Background upgrade started for workspace ${id}`);
 				await refreshData();
@@ -589,14 +534,15 @@ function Dashboard() {
 	const upgradeAllWorkspaces = async () => {
 		try {
 			triggerToast("Initiating bulk upgrade for all outdated workspaces...");
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "upgrade_all_workspaces",
-				arguments: { namespace, jwtPayload },
+				arguments: { namespace },
 			});
 			if (res && res.isError) {
-				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Bulk upgrade failed";
-				triggerToast(`Failed bulk upgrade: ${errMsg}`, "error");
+				triggerToast(
+					`Failed bulk upgrade: ${extractToolError(res, "Bulk upgrade failed")}`,
+					"error",
+				);
 			} else {
 				triggerToast("Bulk background upgrade successfully initiated!");
 				await refreshData();
@@ -628,17 +574,32 @@ function Dashboard() {
 			if (desc) annotations["nogoo9/description"] = desc;
 			if (tag) annotations["nogoo9/tag"] = tag;
 
-			if (advData.context) annotations["nogoo9/context"] = advData.context;
-			if (advData.port) annotations["nogoo9/port"] = advData.port;
-			if (advData.previewPath) annotations["nogoo9/preview.path"] = advData.previewPath;
-			if (advData.previewType) annotations["nogoo9/preview.type"] = advData.previewType;
-			if (advData.gracePeriod) annotations["nogoo9/grace-period"] = advData.gracePeriod;
-			if (advData.initImage) annotations["nogoo9/init.image"] = advData.initImage;
-			if (advData.initCmd) annotations["nogoo9/init.cmd"] = advData.initCmd;
-			if (advData.prestopCmd) annotations["nogoo9/prestop.cmd"] = advData.prestopCmd;
-			if (advData.prestopSidecar) annotations["nogoo9/prestop.sidecar"] = advData.prestopSidecar;
+			if (advData.context) {
+				annotations["nogoo9/required-context"] = advData.context;
+			}
+			if (advData.port) annotations["nogoo9/workspace-port"] = advData.port;
+			if (advData.previewPath) {
+				annotations["nogoo9/preview-path"] = advData.previewPath;
+			}
+			if (advData.previewType) {
+				annotations["nogoo9/preview-type"] = advData.previewType;
+			}
+			if (advData.gracePeriod) {
+				annotations["nogoo9/default-grace-period"] = advData.gracePeriod;
+			}
+			if (advData.initImage) {
+				annotations["nogoo9/init-image"] = advData.initImage;
+			}
+			if (advData.initCmd) {
+				annotations["nogoo9/init-command"] = advData.initCmd;
+			}
+			if (advData.prestopCmd) {
+				annotations["nogoo9/pre-stop-command"] = advData.prestopCmd;
+			}
+			if (advData.prestopSidecar) {
+				annotations["nogoo9/pre-stop-sidecar-image"] = advData.prestopSidecar;
+			}
 
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "create_template",
 				arguments: {
@@ -646,13 +607,14 @@ function Dashboard() {
 					namespace,
 					spec: parsedSpec,
 					annotations,
-					jwtPayload,
 				},
 			});
 
 			if (res && res.isError) {
-				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Registration failed";
-				triggerToast(`Failed to register template: ${errMsg}`, "error");
+				triggerToast(
+					`Failed to register template: ${extractToolError(res, "Registration failed")}`,
+					"error",
+				);
 			} else {
 				triggerToast(`Registered template ${name}`);
 				await refreshData();
@@ -663,17 +625,22 @@ function Dashboard() {
 	};
 
 	const deleteTemplate = async (name: string) => {
-		if (!confirm(`Are you sure you want to delete template ConfigMap "${name}"?`)) return;
+		if (
+			!confirm(`Are you sure you want to delete template ConfigMap "${name}"?`)
+		) {
+			return;
+		}
 		try {
 			triggerToast(`Deleting template "${name}"...`);
-			const jwtPayload = activeToken ? decodeJwt(activeToken) : undefined;
 			const res = await app.callServerTool({
 				name: "delete_template",
-				arguments: { name, namespace, jwtPayload },
+				arguments: { name, namespace },
 			});
 			if (res && res.isError) {
-				const errMsg = res.error || (res.content && (res.content[0] as any)?.text) || "Delete failed";
-				triggerToast(`Failed to delete template: ${errMsg}`, "error");
+				triggerToast(
+					`Failed to delete template: ${extractToolError(res, "Delete failed")}`,
+					"error",
+				);
 			} else {
 				triggerToast(`Deleted template ${name}`);
 				await refreshData();
@@ -694,14 +661,16 @@ function Dashboard() {
 				arguments: {
 					name: ws.podName,
 					namespace,
-					jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 				},
 			});
 			if (res && !res.isError && res.structuredContent) {
 				setLogsText((res.structuredContent as any).logs || "");
 				setActiveLogsWs(ws);
 			} else {
-				triggerToast("Failed to fetch pod logs", "error");
+				triggerToast(
+					extractToolError(res, "Failed to fetch pod logs"),
+					"error",
+				);
 			}
 		} catch (err) {
 			triggerToast(`Logs error: ${err}`, "error");
@@ -715,14 +684,16 @@ function Dashboard() {
 				arguments: {
 					id: ws.id,
 					namespace,
-					jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 				},
 			});
 			if (res && !res.isError && res.structuredContent) {
 				setEventsList((res.structuredContent as any).events || []);
 				setActiveEventsWs(ws);
 			} else {
-				triggerToast("Failed to fetch workspace events", "error");
+				triggerToast(
+					extractToolError(res, "Failed to fetch workspace events"),
+					"error",
+				);
 			}
 		} catch (err) {
 			triggerToast(`Events error: ${err}`, "error");
@@ -737,14 +708,23 @@ function Dashboard() {
 	};
 
 	const getDisplayUser = () => {
-		if (!activeToken) return "Anonymous";
+		if (!activeToken) {
+			return !capabilities.authEnabled ? "guest" : "Anonymous";
+		}
 		const payload = decodeJwt(activeToken);
 		if (payload) {
 			const jsonPath = oauthConfig.subJsonPath || "$.sub";
-			return getValueByJsonPath(payload, jsonPath) || payload.sub || payload.name || "User";
+			const rawSub =
+				getValueByJsonPath(payload, jsonPath) ??
+				payload.sub ??
+				payload.name ??
+				"User";
+			return String(rawSub);
 		}
-		return "Anonymous";
+		return !capabilities.authEnabled ? "guest" : "Anonymous";
 	};
+
+	const displayUser = getDisplayUser();
 
 	const activeUserWorkspaces = workspaces.filter((ws) => {
 		const matchesQuery =
@@ -752,51 +732,157 @@ function Dashboard() {
 			ws.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
 			(ws.name && ws.name.toLowerCase().includes(searchQuery.toLowerCase()));
 		if (!matchesQuery) return false;
-		if (capabilities.isAdmin) return true;
-		const displayUser = getDisplayUser();
-		return ws.userSub === displayUser;
+		if (capabilities.isAdmin || !capabilities.authEnabled) return true;
+		return !ws.userSub || ws.userSub === displayUser;
 	});
 
-	const sharedWorkspaces = capabilities.isAdmin
-		? workspaces.filter((ws) => ws.userSub !== getDisplayUser())
-		: [];
-	const upgradeAllBtn = capabilities.isAdmin && workspaces.some((ws) => ws.isOutdated);
+	const sharedWorkspaces =
+		capabilities.isAdmin && capabilities.authEnabled
+			? workspaces.filter((ws) => ws.userSub && ws.userSub !== displayUser)
+			: [];
+	const upgradeAllBtn =
+		capabilities.isAdmin && workspaces.some((ws) => ws.isOutdated);
 
-	if (!isInitialized) {
-		if (connectionError) {
-			return (
-				<div className="min-h-screen bg-[var(--surface)] text-[var(--ink)] flex items-center justify-center p-6">
-					<div className="max-w-md w-full card p-8 space-y-6 text-center shadow-xl border border-[var(--line)]">
-						<div className="w-12 h-12 rounded-full bg-red-500/10 text-red-500 flex items-center justify-center mx-auto">
-							<svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-								<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-							</svg>
+	const submitManualToken = (rawToken: string) => {
+		const token = rawToken.trim();
+		if (!token) return;
+		setManualToken(token, false);
+		triggerToast("Bearer token saved!");
+	};
+
+	const renderDashboardView = () => {
+		if (!isInitialized) {
+			if (connectionError) {
+				return (
+					<div className="min-h-screen bg-[var(--surface)] text-[var(--ink)] flex items-center justify-center p-6">
+						<div className="max-w-md w-full card p-8 space-y-6 text-center shadow-xl border border-[var(--line)]">
+							<div className="w-12 h-12 rounded-full bg-red-500/10 text-red-500 flex items-center justify-center mx-auto">
+								<svg
+									className="w-6 h-6"
+									fill="none"
+									viewBox="0 0 24 24"
+									stroke="currentColor"
+								>
+									<path
+										strokeLinecap="round"
+										strokeLinejoin="round"
+										strokeWidth="2"
+										d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+									/>
+								</svg>
+							</div>
+							<div className="space-y-2">
+								<h2 className="text-lg font-extrabold serif text-[var(--ink)]">
+									Connection Failed
+								</h2>
+								<p className="text-xs text-[var(--ink-3)] leading-relaxed font-mono">
+									{connectionError}
+								</p>
+							</div>
+							<div className="flex flex-col sm:flex-row gap-2">
+								<button
+									onClick={() => window.location.reload()}
+									className="btn btn-primary flex-1 py-2 text-xs cursor-pointer"
+								>
+									Retry Connection
+								</button>
+								{isAuthRequired && (
+									<button
+										onClick={() => void handleLogout()}
+										className="btn btn-ghost border border-[var(--line)] flex-1 py-2 text-xs cursor-pointer"
+									>
+										Logout
+									</button>
+								)}
+							</div>
 						</div>
-						<div className="space-y-2">
-							<h2 className="text-lg font-extrabold serif text-[var(--ink)]">Connection Failed</h2>
-							<p className="text-xs text-[var(--ink-3)] leading-relaxed font-mono">{connectionError}</p>
-						</div>
-						<button
-							onClick={() => window.location.reload()}
-							className="btn btn-primary w-full py-2 text-xs cursor-pointer"
-						>
-							Retry Connection
-						</button>
 					</div>
-				</div>
-			);
-		}
+				);
+			}
 
-		if (!canConnect) {
-			const isExchangingCode = window.location.search.includes("code=");
 			if (isExchangingCode) {
 				return (
 					<div className="min-h-screen bg-[var(--surface)] text-[var(--ink)] flex items-center justify-center p-6">
 						<div className="max-w-sm w-full card p-8 space-y-4 text-center border border-[var(--line)] shadow-lg">
 							<div className="w-8 h-8 rounded-full border-2 border-[var(--accent)] border-t-transparent animate-spin mx-auto"></div>
 							<div className="space-y-1">
-								<h3 className="text-sm font-bold text-[var(--ink)]">Authenticating with Identity Provider</h3>
-								<p className="text-xs text-[var(--ink-3)] font-mono">Exchanging authorization code for session token...</p>
+								<h3 className="text-sm font-bold text-[var(--ink)]">
+									Authenticating with Identity Provider
+								</h3>
+								<p className="text-xs text-[var(--ink-3)] font-mono">
+									Exchanging authorization code for session token...
+								</p>
+							</div>
+						</div>
+					</div>
+				);
+			}
+
+			if (!canConnect) {
+				return (
+					<div className="min-h-screen bg-[var(--surface)] text-[var(--ink)] flex items-center justify-center p-6">
+						<div className="max-w-md w-full card p-8 space-y-6 text-center border border-[var(--line)] shadow-2xl">
+							<div className="w-14 h-14 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center mx-auto shadow-sm">
+								<I.lock className="w-7 h-7" />
+							</div>
+							<div className="space-y-2">
+								<h2 className="text-xl font-extrabold serif text-[var(--ink)]">
+									{uiConfig.title}
+								</h2>
+								<p className="text-xs text-[var(--ink-3)] leading-relaxed">
+									{uiConfig.subtitle}
+								</p>
+							</div>
+							<div className="p-4 rounded-xl bg-[var(--surface-2)] border border-[var(--line)] text-left space-y-2 text-xs">
+								<div className="font-semibold text-[var(--ink)] flex items-center justify-between">
+									<span>Authentication Required</span>
+									<span className="text-[10px] px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-mono">
+										OIDC / OAuth2
+									</span>
+								</div>
+								<p className="text-[var(--ink-3)]">
+									Please sign in with your Single Sign-On (SSO) credentials to
+									access pod orchestration tools and workspace management.
+								</p>
+							</div>
+							<button
+								onClick={() => void handleLogin()}
+								className="btn btn-primary w-full py-3 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer shadow-md hover:shadow-lg transition-all"
+							>
+								<I.lock className="w-4 h-4" />
+								<span>Sign In with Single Sign-On (SSO)</span>
+							</button>
+							<div className="pt-4 border-t border-[var(--line)] text-left space-y-3">
+								<details className="group">
+									<summary className="text-xs text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer font-mono select-none flex items-center justify-between">
+										<span>Or use manual JWT Bearer token</span>
+										<span className="text-[10px]">▼</span>
+									</summary>
+									<div className="mt-3 space-y-2">
+										<input
+											type="password"
+											placeholder="Paste Bearer JWT token..."
+											className="input w-full text-xs font-mono py-2"
+											onKeyDown={(e) => {
+												if (e.key === "Enter") {
+													submitManualToken(e.currentTarget.value);
+												}
+											}}
+										/>
+										<button
+											onClick={(e) => {
+												const input = e.currentTarget
+													.previousElementSibling as HTMLInputElement | null;
+												if (input) {
+													submitManualToken(input.value);
+												}
+											}}
+											className="btn btn-secondary w-full py-1.5 text-xs font-mono cursor-pointer"
+										>
+											Save & Connect
+										</button>
+									</div>
+								</details>
 							</div>
 						</div>
 					</div>
@@ -805,65 +891,15 @@ function Dashboard() {
 
 			return (
 				<div className="min-h-screen bg-[var(--surface)] text-[var(--ink)] flex items-center justify-center p-6">
-					<div className="max-w-md w-full card p-8 space-y-6 text-center border border-[var(--line)] shadow-2xl">
-						<div className="w-14 h-14 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center mx-auto shadow-sm">
-							<I.lock className="w-7 h-7" />
-						</div>
-						<div className="space-y-2">
-							<h2 className="text-xl font-extrabold serif text-[var(--ink)]">{uiConfig.title}</h2>
-							<p className="text-xs text-[var(--ink-3)] leading-relaxed">{uiConfig.subtitle}</p>
-						</div>
-						<div className="p-4 rounded-xl bg-[var(--surface-2)] border border-[var(--line)] text-left space-y-2 text-xs">
-							<div className="font-semibold text-[var(--ink)] flex items-center justify-between">
-								<span>Authentication Required</span>
-								<span className="text-[10px] px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-mono">OIDC / OAuth2</span>
-							</div>
-							<p className="text-[var(--ink-3)]">Please sign in with your Single Sign-On (SSO) credentials to access pod orchestration tools and workspace management.</p>
-						</div>
-						<button
-							onClick={handleLogin}
-							className="btn btn-primary w-full py-3 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer shadow-md hover:shadow-lg transition-all"
-						>
-							<I.lock className="w-4 h-4" />
-							<span>Sign In with Single Sign-On (SSO)</span>
-						</button>
-						<div className="pt-4 border-t border-[var(--line)] text-left space-y-3">
-							<details className="group">
-								<summary className="text-xs text-[var(--ink-3)] hover:text-[var(--ink)] cursor-pointer font-mono select-none flex items-center justify-between">
-									<span>Or use manual JWT Bearer token</span>
-									<span className="text-[10px]">▼</span>
-								</summary>
-								<div className="mt-3 space-y-2">
-									<input
-										type="password"
-										placeholder="Paste Bearer JWT token..."
-										className="input w-full text-xs font-mono py-2"
-										onKeyDown={(e) => {
-											if (e.key === "Enter" && e.currentTarget.value.trim()) {
-												const token = e.currentTarget.value.trim();
-												localStorage.setItem("nocr_token", token);
-												setActiveToken(token);
-												setIsAutoRefresh(true);
-												localStorage.setItem("nocr_auto_refresh", "true");
-												triggerToast("Bearer token saved!");
-											}
-										}}
-									/>
-									<button
-										onClick={(e) => {
-											const input = e.currentTarget.previousElementSibling as HTMLInputElement;
-											if (input && input.value.trim()) {
-												const token = input.value.trim();
-												localStorage.setItem("nocr_token", token);
-												setActiveToken(token);
-											}
-										}}
-										className="btn btn-secondary w-full py-1.5 text-xs font-mono cursor-pointer"
-									>
-										Save & Connect
-									</button>
-								</div>
-							</details>
+					<div className="max-w-sm w-full card p-8 space-y-4 text-center border border-[var(--line)] shadow-lg">
+						<div className="w-8 h-8 rounded-full border-2 border-[var(--accent)] border-t-transparent animate-spin mx-auto"></div>
+						<div className="space-y-1">
+							<h3 className="text-sm font-bold text-[var(--ink)]">
+								Connecting to MCP Host
+							</h3>
+							<p className="text-xs text-[var(--ink-3)] font-mono">
+								Initializing Model Context Protocol Client Handshake...
+							</p>
 						</div>
 					</div>
 				</div>
@@ -871,19 +907,6 @@ function Dashboard() {
 		}
 
 		return (
-			<div className="min-h-screen bg-[var(--surface)] text-[var(--ink)] flex items-center justify-center p-6">
-				<div className="max-w-sm w-full card p-8 space-y-4 text-center border border-[var(--line)] shadow-lg">
-					<div className="w-8 h-8 rounded-full border-2 border-[var(--accent)] border-t-transparent animate-spin mx-auto"></div>
-					<div className="space-y-1">
-						<h3 className="text-sm font-bold text-[var(--ink)]">Connecting to MCP Host</h3>
-						<p className="text-xs text-[var(--ink-3)] font-mono">Initializing Model Context Protocol Client Handshake...</p>
-					</div>
-				</div>
-			</div>
-		);
-	}
-
-	return (
 		<div className="min-h-screen bg-[var(--surface)] text-[var(--ink)] transition-colors duration-200">
 			{/* Top Navbar */}
 			<header className="sticky top-0 z-40 bg-[var(--surface)]/85 backdrop-blur-md border-b border-[var(--line)] px-6 py-3 transition-colors">
@@ -941,7 +964,10 @@ function Dashboard() {
 						</div>
 
 						{/* Workspace open mode toggler */}
-						<div className="flex bg-[var(--sunken)] p-1 rounded-lg border border-[var(--line)]" title="Default launch target for workspaces">
+						<div
+							className="flex bg-[var(--sunken)] p-1 rounded-lg border border-[var(--line)]"
+							title="Default launch target for workspaces"
+						>
 							<button
 								onClick={() => {
 									setWorkspaceOpenMode("tab");
@@ -950,8 +976,18 @@ function Dashboard() {
 								className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors flex items-center gap-1 cursor-pointer ${workspaceOpenMode === "tab" ? "bg-[var(--card)] text-[var(--ink)] shadow-sm font-bold" : "text-[var(--ink-3)] hover:text-[var(--ink)]"}`}
 								title="Open workspaces in a new browser tab"
 							>
-								<svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-									<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+								<svg
+									className="w-3 h-3"
+									fill="none"
+									viewBox="0 0 24 24"
+									stroke="currentColor"
+								>
+									<path
+										strokeLinecap="round"
+										strokeLinejoin="round"
+										strokeWidth="2.5"
+										d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"
+									/>
 								</svg>
 								<span className="hidden lg:inline">Tab</span>
 							</button>
@@ -970,16 +1006,19 @@ function Dashboard() {
 
 						{/* Manual MCP State Sync Button */}
 						<button
+							disabled={isRefreshingState}
 							onClick={() => {
 								setIsRefreshingState(true);
 								void refreshData().finally(() => {
 									setTimeout(() => setIsRefreshingState(false), 500);
 								});
 							}}
-							className="px-2.5 py-1 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-[var(--ink)] hover:border-[var(--accent)] transition-all cursor-pointer flex items-center gap-1.5 shadow-xs text-xs font-semibold"
+							className="px-2.5 py-1 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-[var(--ink)] hover:border-[var(--accent)] transition-all cursor-pointer flex items-center gap-1.5 shadow-xs text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
 							title={`Sync MCP Workspaces & Templates (Current Polling: ${mcpRefreshInterval > 0 ? `${mcpRefreshInterval}s` : "Disabled (Manual)"})`}
 						>
-							<I.sync className={`w-3.5 h-3.5 text-[var(--accent)] ${isRefreshingState ? "animate-spin" : ""}`} />
+							<I.sync
+								className={`w-3.5 h-3.5 text-[var(--accent)] ${isRefreshingState ? "animate-spin" : ""}`}
+							/>
 							<span className="hidden sm:inline">Sync</span>
 						</button>
 
@@ -1003,10 +1042,12 @@ function Dashboard() {
 											</div>
 											<div className="text-left hidden sm:block">
 												<div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1 group-hover:text-[var(--accent)] transition-colors">
-													{getDisplayUser()}
+													{displayUser}
 												</div>
 												<div className="text-[9px] font-mono text-[var(--ink-3)] flex items-center gap-1">
-													<span>{isAutoRefresh ? "Auto-Relogin ON" : "SSO Active"}</span>
+													<span>
+														{isAutoRefresh ? "Auto-Relogin ON" : "SSO Active"}
+													</span>
 												</div>
 											</div>
 										</button>
@@ -1020,9 +1061,13 @@ function Dashboard() {
 															<I.user className="w-5 h-5" />
 														</div>
 														<div>
-															<div className="text-xs font-bold text-[var(--ink)]">{getDisplayUser()}</div>
+															<div className="text-xs font-bold text-[var(--ink)]">
+																{displayUser}
+															</div>
 															<div className="text-[10px] text-[var(--ink-3)] font-mono">
-																{capabilities.isAdmin ? "Cluster Admin" : "User Workspace"}
+																{capabilities.isAdmin
+																	? "Cluster Admin"
+																	: "User Workspace"}
 															</div>
 														</div>
 													</div>
@@ -1047,18 +1092,23 @@ function Dashboard() {
 															type="button"
 															onClick={() => {
 																const next = !isAutoRefresh;
-																setIsAutoRefresh(next);
-																localStorage.setItem("nocr_auto_refresh", String(next));
-																triggerToast(`Auto-Relogin ${next ? "Enabled" : "Disabled"}`);
+																updateAutoRefresh(next);
+																triggerToast(
+																	`Auto-Relogin ${next ? "Enabled" : "Disabled"}`,
+																);
 															}}
 															className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-																isAutoRefresh ? "bg-emerald-500" : "bg-[var(--line)]"
+																isAutoRefresh
+																	? "bg-emerald-500"
+																	: "bg-[var(--line)]"
 															}`}
 															title="Toggle Automatic SSO Relogin on session expiry"
 														>
 															<span
 																className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-																	isAutoRefresh ? "translate-x-4" : "translate-x-0"
+																	isAutoRefresh
+																		? "translate-x-4"
+																		: "translate-x-0"
 																}`}
 															/>
 														</button>
@@ -1084,7 +1134,7 @@ function Dashboard() {
 													<button
 														onClick={() => {
 															setShowProfileMenu(false);
-															handleLogout();
+															void handleLogout();
 														}}
 														className="btn text-xs py-2 px-3 text-red-500 hover:bg-red-500/10 border border-red-500/20 rounded-xl cursor-pointer"
 													>
@@ -1096,7 +1146,7 @@ function Dashboard() {
 									</div>
 								) : (
 									<button
-										onClick={handleLogin}
+										onClick={() => void handleLogin()}
 										className="btn btn-primary text-xs py-1.5 px-3 flex items-center gap-1.5 shadow-sm"
 									>
 										<I.users className="w-3.5 h-3.5" />
@@ -1141,10 +1191,16 @@ function Dashboard() {
 					<div className="bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 p-4 rounded-2xl flex items-center justify-between text-xs font-semibold animate-pulse">
 						<div className="flex items-center gap-2">
 							<I.info className="w-4 h-4 text-amber-500 shrink-0" />
-							<span>Your SSO session expires in less than 5 minutes. Click Re-Authenticate to maintain active workspace connections.</span>
+							<span>
+								Your SSO session expires in less than 5 minutes. Click
+								Re-Authenticate to maintain active workspace connections.
+							</span>
 						</div>
 						{isAuthRequired && (
-							<button onClick={handleLogin} className="btn bg-amber-500 text-white text-xs py-1 px-3 rounded-lg font-bold hover:bg-amber-600 cursor-pointer">
+							<button
+								onClick={() => void handleLogin()}
+								className="btn bg-amber-500 text-white text-xs py-1 px-3 rounded-lg font-bold hover:bg-amber-600 cursor-pointer"
+							>
 								Re-Authenticate
 							</button>
 						)}
@@ -1156,8 +1212,9 @@ function Dashboard() {
 						workspaceId={activeConsoleWsId}
 						namespace={namespace}
 						activeToken={activeToken}
-						currentUser={getDisplayUser()}
+						currentUser={displayUser}
 						basePath={basePath}
+						authEnabled={capabilities.authEnabled}
 						onBack={() => setActiveConsoleWsId(null)}
 						refreshAll={refreshData}
 					/>
@@ -1169,7 +1226,10 @@ function Dashboard() {
 								<h2 className="eyebrow">Available Pod Templates</h2>
 								<div className="flex-grow h-[1px] bg-[var(--line)]"></div>
 								{capabilities.enabledTools.includes("create_template") && (
-									<button className="btn btn-ghost text-xs py-1" onClick={() => setIsCreatingTemplate(true)}>
+									<button
+										className="btn btn-ghost text-xs py-1"
+										onClick={() => setIsCreatingTemplate(true)}
+									>
 										<I.plus className="w-3.5 h-3.5 mr-1" /> Add Template Spec
 									</button>
 								)}
@@ -1177,32 +1237,54 @@ function Dashboard() {
 
 							<div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">
 								{templates.map((tmpl) => {
-									const access = checkTemplateAccess(tmpl, activeToken, capabilities.isAdmin);
-									const hasRestrictions = (tmpl.allowedRoles && tmpl.allowedRoles.length > 0) || (tmpl.allowedScopes && tmpl.allowedScopes.length > 0);
+									const access = checkTemplateAccess(
+										tmpl,
+										activeToken,
+										capabilities.isAdmin,
+										{ authEnabled: capabilities.authEnabled },
+									);
+									const hasRestrictions =
+										(tmpl.allowedRoles && tmpl.allowedRoles.length > 0) ||
+										(tmpl.allowedScopes && tmpl.allowedScopes.length > 0);
+									const canDeleteTemplate =
+										!tmpl.isLocal &&
+										(!capabilities.authEnabled ||
+											tmpl.userSub === displayUser ||
+											capabilities.isAdmin);
 									return (
 										<div
 											key={tmpl.name}
 											className={`card p-5 flex flex-col justify-between min-h-[140px] transition-all ${
-												access.isAllowed ? "card-ws-hover" : "opacity-60 bg-[var(--surface-muted)] border-dashed"
+												access.isAllowed
+													? "card-ws-hover"
+													: "opacity-60 bg-[var(--surface-muted)] border-dashed"
 											}`}
 										>
 											<div>
 												<div className="flex items-center justify-between mb-2">
 													<div className="flex items-center gap-1.5 truncate">
 														{!access.isAllowed && (
-															<span className="text-amber-500 shrink-0" title={access.reason}>
+															<span
+																className="text-amber-500 shrink-0"
+																title={access.reason}
+															>
 																<I.lock className="w-3.5 h-3.5" />
 															</span>
 														)}
-														<h3 className="text-sm font-extrabold font-mono text-[var(--ink)] truncate" title={tmpl.name}>
+														<h3
+															className="text-sm font-extrabold font-mono text-[var(--ink)] truncate"
+															title={tmpl.name}
+														>
 															{tmpl.name}
 														</h3>
 													</div>
 													<div className="flex items-center gap-1.5 shrink-0">
-														<span className="badge-pill text-[9px]">{tmpl.tag || "dev"}</span>
-														{!tmpl.isLocal && (tmpl.userSub === getDisplayUser() || capabilities.isAdmin) && (
+														<span className="badge-pill text-[9px]">
+															{tmpl.tag || "dev"}
+														</span>
+														{canDeleteTemplate && (
 															<button
-																onClick={() => deleteTemplate(tmpl.name)}
+																onClick={() => void deleteTemplate(tmpl.name)}
 																className="btn btn-ghost p-1 text-red-500 hover:bg-red-500/10 rounded-md transition-colors"
 																title="Delete Template Spec"
 															>
@@ -1211,24 +1293,54 @@ function Dashboard() {
 														)}
 													</div>
 												</div>
-												<p className="text-xs text-[var(--ink-2)] leading-relaxed">{tmpl.description || "Reusable container pod sandbox template ConfigMap."}</p>
+												<p className="text-xs text-[var(--ink-2)] leading-relaxed">
+													{tmpl.description ||
+														"Reusable container pod sandbox template ConfigMap."}
+												</p>
 												<div className="flex flex-wrap gap-2 text-[10px] text-[var(--ink-3)] mt-2 font-mono">
-													{tmpl.version && <span>Version: <strong className="text-[var(--ink-2)]">{tmpl.version}</strong></span>}
+													{tmpl.version && (
+														<span>
+															Version:{" "}
+															<strong className="text-[var(--ink-2)]">
+																{tmpl.version}
+															</strong>
+														</span>
+													)}
 													{tmpl.isLocal ? (
-														<span>Source: <strong className="text-[var(--ink-2)]">Local (Immutable)</strong></span>
+														<span>
+															Source:{" "}
+															<strong className="text-[var(--ink-2)]">
+																Local (Immutable)
+															</strong>
+														</span>
 													) : (
-														tmpl.userSub && <span>Creator: <strong className="text-[var(--ink-2)]">{tmpl.userSub}</strong></span>
+														tmpl.userSub && (
+															<span>
+																Creator:{" "}
+																<strong className="text-[var(--ink-2)]">
+																	{tmpl.userSub}
+																</strong>
+															</span>
+														)
 													)}
 												</div>
 												{hasRestrictions && (
 													<div className="flex flex-wrap gap-1.5 mt-2.5 text-[9px]">
 														{tmpl.allowedRoles?.map((role: string) => (
-															<span key={role} className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500 font-mono font-bold" title={`Required role: ${role}`}>
+															<span
+																key={role}
+																className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500 font-mono font-bold"
+																title={`Required role: ${role}`}
+															>
 																role:{role}
 															</span>
 														))}
 														{tmpl.allowedScopes?.map((scope: string) => (
-															<span key={scope} className="px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-500 font-mono font-bold" title={`Required scope: ${scope}`}>
+															<span
+																key={scope}
+																className="px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-500 font-mono font-bold"
+																title={`Required scope: ${scope}`}
+															>
 																scope:{scope}
 															</span>
 														))}
@@ -1236,16 +1348,25 @@ function Dashboard() {
 												)}
 											</div>
 											<div className="flex items-center justify-between mt-4 border-t border-[var(--line)] pt-3">
-												<button className="btn btn-quiet text-xs py-1" onClick={() => setActiveTmplSpec(tmpl)}>
+												<button
+													className="btn btn-quiet text-xs py-1"
+													onClick={() => setActiveTmplSpec(tmpl)}
+												>
 													View Spec JSON
 												</button>
 												<button
 													className={`btn text-xs py-1 px-3 ${
-														access.isAllowed ? "btn-primary" : "btn-ghost opacity-50 cursor-not-allowed text-[var(--ink-3)]"
+														access.isAllowed
+															? "btn-primary"
+															: "btn-ghost opacity-50 cursor-not-allowed text-[var(--ink-3)]"
 													}`}
 													disabled={!access.isAllowed}
-													title={access.isAllowed ? "Spawn Sandbox" : access.reason}
-													onClick={() => access.isAllowed && setSelectedTemplate(tmpl)}
+													title={
+														access.isAllowed ? "Spawn Sandbox" : access.reason
+													}
+													onClick={() =>
+														access.isAllowed && setSelectedTemplate(tmpl)
+													}
 												>
 													{access.isAllowed ? "Spawn Sandbox" : "Restricted"}
 												</button>
@@ -1260,30 +1381,44 @@ function Dashboard() {
 						<section className="space-y-4">
 							<div className="flex items-center gap-2">
 								<h2 className="eyebrow">My Workspace Sandboxes</h2>
-								<span className="badge-pill text-[9px]">{activeUserWorkspaces.length}</span>
+								<span className="badge-pill text-[9px]">
+									{activeUserWorkspaces.length}
+								</span>
 								{upgradeAllBtn && (
-									<button className="btn btn-ghost text-xs text-amber-500 py-1" onClick={upgradeAllWorkspaces}>
+									<button
+										className="btn btn-ghost text-xs text-amber-500 py-1"
+										onClick={() => void upgradeAllWorkspaces()}
+									>
 										Upgrade All Outdated
 									</button>
 								)}
 								<div className="flex-grow h-[1px] bg-[var(--line)]"></div>
 								<button
+									disabled={isRefreshingState}
 									onClick={() => {
 										setIsRefreshingState(true);
 										void refreshData().finally(() => {
 											setTimeout(() => setIsRefreshingState(false), 500);
 										});
 									}}
-									className="btn btn-ghost text-xs py-1 text-[var(--ink-2)] hover:text-[var(--ink)] flex items-center gap-1 cursor-pointer"
+									className="btn btn-ghost text-xs py-1 text-[var(--ink-2)] hover:text-[var(--ink)] flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
 									title="Sync Workspaces & Pod Status"
 								>
-									<I.sync className={`w-3.5 h-3.5 ${isRefreshingState ? "animate-spin text-[var(--accent)]" : ""}`} />
+									<I.sync
+										className={`w-3.5 h-3.5 ${isRefreshingState ? "animate-spin text-[var(--accent)]" : ""}`}
+									/>
 									<span className="hidden sm:inline">Sync State</span>
 								</button>
 							</div>
 
 							{activeUserWorkspaces.length > 0 ? (
-								<div className={layoutMode === "grid" ? "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" : "space-y-4"}>
+								<div
+									className={
+										layoutMode === "grid"
+											? "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6"
+											: "space-y-4"
+									}
+								>
 									{activeUserWorkspaces.map((ws) => (
 										<WorkspaceCard
 											key={ws.id}
@@ -1292,15 +1427,18 @@ function Dashboard() {
 											basePath={basePath}
 											activeToken={activeToken}
 											density={density}
-											currentUser={getDisplayUser()}
+											currentUser={displayUser}
 											workspaceOpenMode={workspaceOpenMode}
 											isAdmin={capabilities.isAdmin}
-											onStop={() => stopWorkspace(ws.id)}
-											onUpgrade={() => upgradeWorkspace(ws.id)}
-											onShowLogs={() => fetchLogs(ws)}
-											onShowEvents={() => fetchEvents(ws)}
+											authEnabled={capabilities.authEnabled}
+											onStop={() => void stopWorkspace(ws.id)}
+											onUpgrade={() => void upgradeWorkspace(ws.id)}
+											onShowLogs={() => void fetchLogs(ws)}
+											onShowEvents={() => void fetchEvents(ws)}
 											onOpenDetails={() => setActiveConsoleWsId(ws.id)}
-											onShowPreview={(path, type) => setPreviewModalConfig({ ws, path, type })}
+											onShowPreview={(path, type) =>
+												setPreviewModalConfig({ ws, path, type })
+											}
 										/>
 									))}
 								</div>
@@ -1309,7 +1447,9 @@ function Dashboard() {
 									<div className="w-10 h-10 rounded-full bg-[var(--sunken)] flex items-center justify-center mx-auto text-[var(--ink-3)] border border-[var(--line)]">
 										<I.spark className="w-5 h-5" />
 									</div>
-									<p className="text-xs text-[var(--ink-3)] font-mono">No active personal workspace sandboxes found.</p>
+									<p className="text-xs text-[var(--ink-3)] font-mono">
+										No active personal workspace sandboxes found.
+									</p>
 								</div>
 							)}
 						</section>
@@ -1318,12 +1458,22 @@ function Dashboard() {
 						{capabilities.isAdmin && sharedWorkspaces.length > 0 && (
 							<section className="space-y-4 pt-4 border-t border-[var(--line)]">
 								<div className="flex items-center gap-2">
-									<h2 className="eyebrow text-amber-500">Other User Workspaces (Admin Access)</h2>
-									<span className="badge-pill bg-amber-500/10 text-amber-500 border-amber-500/20 text-[9px]">{sharedWorkspaces.length}</span>
+									<h2 className="eyebrow text-amber-500">
+										Other User Workspaces (Admin Access)
+									</h2>
+									<span className="badge-pill bg-amber-500/10 text-amber-500 border-amber-500/20 text-[9px]">
+										{sharedWorkspaces.length}
+									</span>
 									<div className="flex-grow h-[1px] bg-[var(--line)]"></div>
 								</div>
 
-								<div className={layoutMode === "grid" ? "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" : "space-y-4"}>
+								<div
+									className={
+										layoutMode === "grid"
+											? "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6"
+											: "space-y-4"
+									}
+								>
 									{sharedWorkspaces.map((ws) => (
 										<WorkspaceCard
 											key={ws.id}
@@ -1332,15 +1482,18 @@ function Dashboard() {
 											basePath={basePath}
 											activeToken={activeToken}
 											density={density}
-											currentUser={getDisplayUser()}
+											currentUser={displayUser}
 											workspaceOpenMode={workspaceOpenMode}
 											isAdmin={capabilities.isAdmin}
-											onStop={() => stopWorkspace(ws.id)}
-											onUpgrade={() => upgradeWorkspace(ws.id)}
-											onShowLogs={() => fetchLogs(ws)}
-											onShowEvents={() => fetchEvents(ws)}
+											authEnabled={capabilities.authEnabled}
+											onStop={() => void stopWorkspace(ws.id)}
+											onUpgrade={() => void upgradeWorkspace(ws.id)}
+											onShowLogs={() => void fetchLogs(ws)}
+											onShowEvents={() => void fetchEvents(ws)}
 											onOpenDetails={() => setActiveConsoleWsId(ws.id)}
-											onShowPreview={(path, type) => setPreviewModalConfig({ ws, path, type })}
+											onShowPreview={(path, type) =>
+												setPreviewModalConfig({ ws, path, type })
+											}
 										/>
 									))}
 								</div>
@@ -1356,7 +1509,7 @@ function Dashboard() {
 					template={selectedTemplate}
 					isAdmin={capabilities.isAdmin}
 					existingWorkspaces={workspaces}
-					currentUser={getDisplayUser()}
+					currentUser={displayUser}
 					onSpawn={spawnWorkspace}
 					onClose={() => setSelectedTemplate(null)}
 					onMeowTrigger={triggerMeowEasterEgg}
@@ -1382,7 +1535,7 @@ function Dashboard() {
 				<LogsViewModal
 					workspace={activeLogsWs}
 					logs={logsText}
-					onRefresh={() => fetchLogs(activeLogsWs)}
+					onRefresh={() => void fetchLogs(activeLogsWs)}
 					onClose={() => setActiveLogsWs(null)}
 				/>
 			)}
@@ -1391,7 +1544,7 @@ function Dashboard() {
 				<EventsViewModal
 					workspace={activeEventsWs}
 					events={eventsList}
-					onRefresh={() => fetchEvents(activeEventsWs)}
+					onRefresh={() => void fetchEvents(activeEventsWs)}
 					onClose={() => setActiveEventsWs(null)}
 				/>
 			)}
@@ -1400,14 +1553,12 @@ function Dashboard() {
 				<TokenSettingsModal
 					activeToken={activeToken}
 					onSave={(tok) => {
-						localStorage.setItem("nocr_token", tok);
-						setActiveToken(tok);
+						setManualToken(tok);
 						setShowTokenModal(false);
 						triggerToast("Updated manual JWT token");
 					}}
 					onClear={() => {
-						localStorage.removeItem("nocr_token");
-						setActiveToken("");
+						clearToken();
 						setShowTokenModal(false);
 						triggerToast("Cleared manual JWT token");
 					}}
@@ -1444,9 +1595,7 @@ function Dashboard() {
 				availableThemes={availableThemes}
 				open={showTweaks}
 				workspaceOpenMode={workspaceOpenMode}
-				isAutoRefresh={isAutoRefresh}
 				mcpRefreshInterval={mcpRefreshInterval}
-				isLoggedIn={!isAuthRequired || !!activeToken}
 				onThemeChange={(t) => {
 					setTheme(t);
 					localStorage.setItem("nocr_theme", t);
@@ -1470,58 +1619,18 @@ function Dashboard() {
 					setWorkspaceOpenMode(m);
 					localStorage.setItem("nocr_workspace_mode", m);
 				}}
-				onAutoRefreshChange={(enabled) => {
-					setIsAutoRefresh(enabled);
-					localStorage.setItem("nocr_auto_refresh", String(enabled));
-					triggerToast(
-						`Auto-Relogin ${enabled ? "Enabled" : "Disabled"}`,
-					);
-				}}
 				onMcpRefreshIntervalChange={(intervalSec) => {
 					setMcpRefreshInterval(intervalSec);
-					localStorage.setItem("nocr_mcp_refresh_interval", String(intervalSec));
+					localStorage.setItem(
+						"nocr_mcp_refresh_interval",
+						String(intervalSec),
+					);
 					triggerToast(
 						`MCP State Refresh ${intervalSec > 0 ? `set to ${intervalSec}s` : "Disabled (Manual)"}`,
 					);
 				}}
 				onClose={() => setShowTweaks(false)}
 			/>
-
-			{/* Toast notifications container */}
-			<div id="toast-container" className="fixed bottom-6 right-6 z-50 flex flex-col gap-3 pointer-events-none max-w-sm w-full">
-				{toasts.map((t) => (
-					<div
-						key={t.id}
-						className={`toast-item toast-${t.type} p-4 rounded-xl border flex items-start gap-3 shadow-lg bg-[var(--card)] border-[var(--line)]`}
-					>
-						<span
-							className={
-								t.type === "success"
-									? "p-1 rounded-md bg-emerald-500/10 text-emerald-500"
-									: "p-1 rounded-md bg-red-500/10 text-red-500"
-							}
-						>
-							{t.type === "success" ? (
-								<svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-									<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" />
-								</svg>
-							) : (
-								<svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-									<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-								</svg>
-							)}
-						</span>
-						<div className="flex-1 text-left">
-							<p className="text-xs font-bold text-[var(--ink)]">
-								{t.type === "success" ? "Success" : "Error"}
-							</p>
-							<p className="text-[11px] text-[var(--ink-2)] mt-0.5 leading-normal">
-								{t.message}
-							</p>
-						</div>
-					</div>
-				))}
-			</div>
 
 			{isMeowActive && <MeowEasterEgg />}
 
@@ -1570,15 +1679,19 @@ function Dashboard() {
 			</footer>
 		</div>
 	);
+	};
+
+	return (
+		<>
+			{renderDashboardView()}
+			<ToastContainer toasts={toasts} />
+		</>
+	);
 }
 
 // Render root mount
 const container = document.getElementById("root");
 if (container) {
 	const root = createRoot(container);
-	root.render(
-		<AppProvider>
-			<Dashboard />
-		</AppProvider>,
-	);
+	root.render(<Dashboard />);
 }

@@ -88,6 +88,8 @@ The server and command-line utility are configurable using CLI options or enviro
 |---|---|---|---|---|
 | `-t, --transport` | `TRANSPORT` | `http` | `http`, `stdio`, `both` | Server transport mode. `both` fires up both transports simultaneously. |
 | `-p, --port` | `PORT` | `3000` | Number | HTTP server port for SSE transport. |
+| `--internal-port` | `INTERNAL_PORT` | `3001` | Number | Pod-internal HTTP port for peer session-key exchange (never exposed on Service/Ingress). |
+| `--trust-proxy` | `TRUST_PROXY` | `false` | String | Fastify trustProxy setting (false, true, hop count, loopback, or comma-separated CIDRs). |
 | `-H, --host` | `HOST` | `0.0.0.0` | String | Host interface to bind the HTTP/SSE server to. |
 | `--base-url` | `BASE_URL` | `""` | Path string | Base URL path prefix for hosting behind a reverse proxy (e.g. `/gateway/no-crd`). |
 | - | `STATELESS` | `false` | `true`, `false` | Enable stateless request handling (no session affinity). |
@@ -112,7 +114,7 @@ The server and command-line utility are configurable using CLI options or enviro
 | CLI Option | Environment Variable | Default | Allowed Values | Description |
 |---|---|---|---|---|
 | `--cors-origin` | `CORS_ALLOWED_ORIGIN`, `CORS_ORIGIN` | `*` | String | CORS Allowed Origin header. |
-| `--cors-methods` | `CORS_ALLOWED_METHODS`, `CORS_METHODS` | `GET, POST, OPTIONS` | String | CORS Allowed Methods header. |
+| `--cors-methods` | `CORS_ALLOWED_METHODS`, `CORS_METHODS` | `GET, POST, PUT, PATCH, DELETE, OPTIONS` | String | CORS Allowed Methods header. |
 | `--cors-headers` | `CORS_ALLOWED_HEADERS`, `CORS_HEADERS` | `Content-Type, Authorization, mcp-protocol-version, mcp-session-id` | String | CORS Allowed Headers header. |
 | `--cors-allow-credentials` | `CORS_ALLOW_CREDENTIALS`, `CORS_CREDENTIALS` | `false` | `true`, `false` | Enable CORS Access-Control-Allow-Credentials header. |
 | `--cors-expose-headers` | `CORS_EXPOSED_HEADERS`, `CORS_EXPOSED` | `mcp-session-id, x-refreshed-token` | String | Custom CORS Access-Control-Expose-Headers header. |
@@ -156,13 +158,15 @@ The server and command-line utility are configurable using CLI options or enviro
 | `--auth-required-read-role` | `AUTH_REQUIRED_READ_ROLE` | `viewer` | String | User role required for read operations. If not set, read role check is bypassed. |
 | `--auth-required-write-role` | `AUTH_REQUIRED_WRITE_ROLE` | `user` | String | User role required for write/mutation operations. If not set, write role check is bypassed. |
 | - | `PROXY_SESSION_TTL` | `1800` | Number | Session cookie expiration lifetime in seconds (sliding window duration). |
-| - | `PROXY_REFRESH_COOKIE_TTL` | `604800` | Number | Default Max-Age for the encrypted refresh token cookie (nocr_refresh). Overridden by the IdP's refresh_expires_in when available. |
-| - | `PROXY_TOKEN_COOKIE_TTL` | `86400` | Number | Default Max-Age for the access token cookie (nocr_token). Overridden by the JWT exp claim when available. |
+| - | `PROXY_REFRESH_COOKIE_TTL` | `604800` | Number | Upper-bound Max-Age cap in seconds for the encrypted refresh token cookie (nocr_refresh), clamped via min() against the IdP's refresh_expires_in when available. |
+| - | `PROXY_TOKEN_COOKIE_TTL` | `86400` | Number | Upper-bound Max-Age cap in seconds for the access token cookie (nocr_token), clamped via min() against the JWT exp remaining lifetime when available. |
+| `--auth-cookie-secure` | `AUTH_COOKIE_SECURE` | `auto` | `auto`, `true`, `false` | Controls the Secure attribute on auth cookies (`auto`, `true`, or `false`). |
 | - | `PROXY_SESSION_SECRET` | `""` | String | HMAC secret key used to sign stateless session cookies. Falls back to `JWT_SECRET` if not configured. |
 | - | `OAUTH_SCOPES` | `openid profile email offline_access` | Space-separated scope string | OAuth scopes to request during authorization. Include 'offline_access' for refresh tokens. |
 | - | `OAUTH_AUTHORIZATION_URL` | - | URL string | Direct OAuth authorization URL. |
 | - | `OAUTH_SERVER_DISCOVERY_URL`, `OAUTH_DISCOVERY_URL` | - | URL string | Discovery URL for the OAuth server used by the backend gateway. Falls back to OAUTH_DISCOVERY_URL. |
-| - | `OAUTH_TOKEN_URL`, `OAUTH_SERVER_TOKEN_URL` | - | URL string | Direct OAuth token exchange endpoint for the backend server. |
+| - | `OAUTH_TOKEN_URL` | - | URL string | Direct OAuth token exchange endpoint for the Web UI. |
+| - | `OAUTH_SERVER_TOKEN_URL`, `OAUTH_TOKEN_URL` | - | URL string | Direct OAuth token exchange endpoint for backend server-side refresh. Falls back to OAUTH_TOKEN_URL. |
 | - | `OAUTH_END_SESSION_URL` | - | URL string | Direct OAuth logout endpoint. |
 | `--auth-inject-workspace-jwt` | `AUTH_INJECT_WORKSPACE_JWT` | `true` | `true`, `false` | Determines if the custom 'x-workspace-jwt' header containing the raw token is injected into proxy requests. |
 | - | `AUTH_DEFAULT_ROLE` | `viewer` | String | Fallback role if the token does not provide scopes/roles. |
@@ -209,7 +213,7 @@ Below is the mapping showing which Kubernetes API resources and verbs each MCP t
 
 | Required Verb | Associated MCP Tools | Description / Purpose |
 |---|---|---|
-| `list` | `get_workspace_events` |  |
+| `list` | `get_workspace_events` | List pod lifecycle events. |
 
 ### Resource: `namespaces`
 
@@ -223,9 +227,9 @@ Below is the mapping showing which Kubernetes API resources and verbs each MCP t
 |---|---|---|
 | `create` | `create_pod`, `create_pod_from_template`, `spawn_workspace`, `upgrade_all_workspaces`, `upgrade_workspace` | Provision and deploy new pods or workspace sandboxes. |
 | `delete` | `delete_pod`, `stop_workspace`, `upgrade_all_workspaces`, `upgrade_workspace` | Terminate and clean up pods or workspace sandboxes. |
-| `get` | `get_pod`, `get_workspace`, `upgrade_workspace` | Retrieve detailed JSON spec for a specific pod. |
-| `list` | `list_pods`, `list_workspaces`, `upgrade_all_workspaces` | Retrieve lists of pods or agent workspace pods. |
-| `patch` | `patch_pod` | Strategic merge patch labels, annotations, or resource requests/limits. |
+| `get` | `delete_pod`, `get_pod`, `get_pod_logs`, `patch_pod`, `upgrade_all_workspaces`, `upgrade_workspace` | Retrieve detailed JSON spec for a specific pod. |
+| `list` | `get_workspace`, `get_workspace_events`, `list_pods`, `list_workspaces`, `spawn_workspace`, `stop_workspace`, `upgrade_all_workspaces`, `upgrade_workspace` | Retrieve lists of pods or agent workspace pods. |
+| `patch` | `patch_pod`, `upgrade_all_workspaces`, `upgrade_workspace` | Strategic merge patch labels, annotations, or resource requests/limits. |
 
 ### Resource: `pods/log`
 

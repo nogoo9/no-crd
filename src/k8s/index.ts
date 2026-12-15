@@ -1,6 +1,8 @@
 export { applySpawnerAnnotations } from "./annotations.js";
 export {
+	_resetJwksCacheForTesting,
 	base64urlDecode,
+	checkResourceAllowed,
 	decodeJwtPayload,
 	extractAdminRole,
 	extractTokenFromCookie,
@@ -9,6 +11,8 @@ export {
 	hasRequiredScope,
 	isAdminUser,
 	requestContextStore,
+	TokenAudienceError,
+	validateTokenAudience,
 	verifyAccessOrThrow,
 	verifyRoleOrThrow,
 	verifyScopeOrThrow,
@@ -31,6 +35,8 @@ export {
 	type CustomToolResult,
 	errorResult,
 	getK8sError,
+	isForbidden,
+	isNotFound,
 	type K8sErrorDetails,
 } from "./errors.js";
 export {
@@ -58,6 +64,7 @@ export {
 	REQUIRED_PERMISSIONS,
 } from "./permissions.js";
 export {
+	assertNoReservedPodLabels,
 	createPodFromArgs,
 	parseWorkspaceApis,
 	podToSummary,
@@ -65,6 +72,7 @@ export {
 	type WorkspaceApi,
 } from "./pods.js";
 export {
+	assertSafeNonAdminPodSpec,
 	Container,
 	EnvFromSource,
 	EnvVar,
@@ -79,9 +87,16 @@ export {
 	decryptRefreshToken,
 	encryptRefreshToken,
 	extractSessionCookieUserSub,
+	formatPeerUrl,
+	getActiveSiblingPodIps,
 	getSessionKey,
+	getSessionKeySource,
+	normalizeIp,
 	reconstructSessionPayload,
 	resolveSessionSecret,
+	resolveSessionSecretFromEnvOrStore,
+	resolveSessionSecretWithPeers,
+	type SessionKeySource,
 	type SessionPayload,
 	verifySessionCookie,
 } from "./session.js";

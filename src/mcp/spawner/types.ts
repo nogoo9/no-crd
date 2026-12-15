@@ -7,6 +7,7 @@ export const WorkspaceApiSchema = z.object({
 	desc: z.string().optional(),
 	method: z.string().optional(),
 	refresh: z.string().optional(),
+	visibility: z.string().optional(),
 });
 
 export const ListWorkspacesOutputSchema = z.object({
@@ -38,6 +39,8 @@ export const StopWorkspaceOutputSchema = z.object({
 export const SpawnWorkspaceOutputSchema = z.object({
 	id: z.string(),
 	podName: z.string(),
+	status: z.string().optional(),
+	namespace: z.string().optional(),
 });
 
 export const GetWorkspaceOutputSchema = z.object({
@@ -73,6 +76,7 @@ export const GetWorkspaceEventsOutputSchema = z.object({
 			reason: z.string(),
 			message: z.string(),
 			timestamp: z.string(),
+			podName: z.string().optional(),
 		}),
 	),
 });

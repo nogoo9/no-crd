@@ -148,7 +148,7 @@ The reverse proxy validates this token, allows access to the pod, and immediatel
 ```http
 Set-Cookie: nocr_token=<JWT>; Path=/route/ws-1/; SameSite=Lax; HttpOnly; Max-Age=<ttl>
 ```
-The `Max-Age` is dynamically derived from the JWT's `exp` claim (remaining seconds until expiry), falling back to the `PROXY_TOKEN_COOKIE_TTL` environment variable (default: 86400 seconds / 24 hours). Subsequent requests (loading JS, CSS, images, or opening WebSockets) automatically transmit the cookie.
+The `Max-Age` is derived from `min(remainingSecondsFromExp, PROXY_TOKEN_COOKIE_TTL)` (default ceiling: `86400` seconds / 24 hours; see Issue `#33`), falling back to `PROXY_TOKEN_COOKIE_TTL` only when `exp` is absent and clearing expired tokens immediately when `remaining <= 0`. Subsequent requests (loading JS, CSS, images, or opening WebSockets) automatically transmit the cookie.
 
 ### 2. Direct URL Access & SSO Redirect
 If a user navigates directly to a workspace URL (e.g. `http://localhost:3000/route/ws-1/`) and has no active cookies:
@@ -162,21 +162,28 @@ If a user navigates directly to a workspace URL (e.g. `http://localhost:3000/rou
 
 ### 3. Session Cookies Resilience
 To keep sessions resilient and survive short access token lifetimes:
-- A stateless signed cookie (`nocr_sess`) is minted on first successful JWT verification.
-- **BFF Token Refresh**: If the OIDC Identity Provider returns a `refresh_token` during OIDC PKCE login, the gateway encrypts it inside a secure, HttpOnly cookie `nocr_refresh`. When the access token expires, the gateway automatically performs a backchannel exchange with the IdP, updates the client cookies, and completes the request transparently.
-- **Dynamic Cookie TTLs**: Each cookie's `Max-Age` is derived from the actual token lifetime — `nocr_token` uses the JWT `exp` claim, `nocr_refresh` uses the IdP's `refresh_expires_in` field — preventing stale cookies from outliving their tokens. See the [Cookie TTL Alignment](./architecture.md#cookie-ttl-alignment) section in the Architecture Guide.
+- A stateless signed cookie (`nocr_sess`, carrying `sub`, `roles`, and `scopes`) is minted on first successful JWT verification.
+- **BFF Token Refresh**: If the OIDC Identity Provider returns a `refresh_token` during OIDC PKCE login, the UI stores it via `POST /auth/set-refresh`, and the gateway encrypts it inside a `nocr_refresh` cookie (`HttpOnly`, `SameSite=Lax`, `Secure` controlled by `AUTH_COOKIE_SECURE`). When performing backchannel token refreshes inside Kubernetes, `OAUTH_SERVER_TOKEN_URL` takes precedence over `OAUTH_TOKEN_URL`.
+- **Upper-Bound Dynamic Cookie TTLs (Issue #33)**: Each cookie's `Max-Age` is capped by its configured limit — `nocr_token` uses `min(jwtExpRemaining, PROXY_TOKEN_COOKIE_TTL)` and `nocr_refresh` uses `min(refresh_expires_in, PROXY_REFRESH_COOKIE_TTL)` (positive finite values only; invalid or `0` claims fall back cleanly to the configured TTL without `NaN` propagation). See [Cookie TTL Alignment](./architecture.md#cookie-ttl-alignment).
+- **Proxy Trust & Cookie `Secure` Attribute**: Set `TRUST_PROXY=true` (or CIDR/hop count; default `false`) when terminating TLS at a reverse proxy/Ingress so `AUTH_COOKIE_SECURE=auto` accurately detects `X-Forwarded-Proto: https` (or set `AUTH_COOKIE_SECURE=true` explicitly).
+- **Internal Peer Port Isolation**: Multi-replica zero-`secrets`-RBAC peer key discovery binds `/internal/session-key` on `INTERNAL_PORT` (`3001`, pod-internal only) rather than the public traffic port (`PORT`).
+- **CSRF-Safe Logout**: `/logout` and `/mcp/logout` require `POST` (`GET` returns `405 Method Not Allowed` with `Allow: POST`) and scope workspace cookie clearing strictly to authenticated caller pods.
 - **Stale Cookie Cleanup**: If a refresh attempt fails (e.g. the IdP rejects an expired refresh token), the gateway immediately clears the `nocr_refresh` cookie to prevent repeated futile round-trips to the IdP.
 - **Refresh Token Rotation Safety**: The gateway supports strict refresh token rotation via a singleflight deduplication pattern — concurrent requests for the same token are coalesced into a single IdP round-trip, preventing race conditions where a second request would find the token already revoked. See [Refresh Token Rotation & Singleflight](./architecture.md#refresh-token-rotation--singleflight-deduplication) in the Architecture Guide.
 - **Popup SSO Renewal**: In environments where refresh tokens are restricted, the dashboard displays a warning banner 60 seconds before token expiration. Clicking "Renew" launches a user-initiated login popup window to renew the session with the IdP without leaving the page.
 - **Cross-Tab Synchronization**: Token state updates are synchronized across all open browser tabs and workspace sessions via window `storage` listeners.
 
-#### Cookie TTL Configuration
+#### Cookie TTL & Security Configuration
 
 | Environment Variable | Default | Description |
 |---|---|---|
 | `PROXY_SESSION_TTL` | `1800` (30 min) | Max-Age for the `nocr_sess` session cookie |
-| `PROXY_REFRESH_COOKIE_TTL` | `604800` (7 days) | Default Max-Age for `nocr_refresh`; overridden by IdP's `refresh_expires_in` when available |
-| `PROXY_TOKEN_COOKIE_TTL` | `86400` (24 hours) | Default Max-Age for `nocr_token`; overridden by JWT `exp` when available |
+| `PROXY_REFRESH_COOKIE_TTL` | `604800` (7 days) | Upper-bound cap (`min(refresh_expires_in, PROXY_REFRESH_COOKIE_TTL)`) for `nocr_refresh` |
+| `PROXY_TOKEN_COOKIE_TTL` | `86400` (24 hours) | Upper-bound cap (`min(jwtExpRemaining, PROXY_TOKEN_COOKIE_TTL)`) for `nocr_token` |
+| `AUTH_COOKIE_SECURE` | `auto` | Sets cookie `Secure` flag (`auto` inspects request TLS / trusted `X-Forwarded-Proto`, or explicit `true`/`false`) |
+| `TRUST_PROXY` | `false` | Fastify `trustProxy` setting (`false`, `true`, hop count, or CIDR/IP list) for forwarded proto/IP headers |
+| `OAUTH_SERVER_TOKEN_URL` | - | Internal/cluster token endpoint used by the gateway BFF (takes precedence over browser `OAUTH_TOKEN_URL`) |
+| `INTERNAL_PORT` | `3001` | Dedicated pod-internal port serving `/internal/session-key` when `env`/K8s `Secret` key resolution is inactive |
 
 ---
 
@@ -201,10 +208,13 @@ The gateway validates the user's cookies/token, then **rewrites request headers*
 
 | Header | Value | Always Present |
 |---|---|---|
-| `x-user-sub` | User's OIDC `sub` claim (e.g. `alice@company.com`) | Yes (if JWT has `sub`) |
+| `x-user-sub` | User's K8s-label-safe OIDC subject claim (e.g. `alice-smith`) | Yes (if JWT has valid `sub`) |
 | `x-user-roles` | Comma-separated roles (e.g. `user,admin`) | If roles claim exists |
 | `authorization` | `Bearer <JWT access token>` | If raw token is available |
-| `x-workspace-jwt` | Raw JWT access token (same as Bearer) | If `INJECT_WORKSPACE_JWT=true` |
+| `x-workspace-jwt` | Raw JWT access token (same as Bearer) | If `AUTH_INJECT_WORKSPACE_JWT=true` |
+
+> [!IMPORTANT]
+> The extracted subject from `AUTH_SUB_JSONPATH` (default `$.sub`) MUST satisfy Kubernetes label value constraints (`1–63` characters matching `^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`, no `@` or `|`). Requests carrying non-conforming subjects fail closed with HTTP `403 Forbidden` (`InvalidUserIdentityError`). If your OIDC provider places email addresses in `sub`, configure `AUTH_SUB_JSONPATH` to point to a label-safe claim (such as `$.preferred_username` or `$.custom_user_id`).
 
 **Example: Node.js/Express reading injected headers**
 
@@ -237,8 +247,9 @@ const data = await resp.json();
 // {
 //   "token": "eyJhbGciOiJSUzI1NiIs...",  // Raw JWT (or null if only session cookie)
 //   "session": {
-//     "sub": "alice@company.com",
+//     "sub": "alice-smith",
 //     "roles": ["user", "admin"],
+//     "scopes": ["openid", "mcp:read"],
 //     "iat": 1718234567,
 //     "exp": 1718236367
 //   }
@@ -348,8 +359,9 @@ annotations:
 ```
 
 When `auth-require-token` is `true`:
-- If the user only has a session cookie but no raw JWT, they are redirected to the dashboard login page
-- This ensures the workspace always has a fresh, verifiable token available at `_auth/token`
+- If the request only carries a `nocr_sess` session cookie (without a raw JWT), the proxy first attempts a backchannel refresh using `nocr_refresh` (`OAUTH_SERVER_TOKEN_URL`) and emits updated cookies plus `x-refreshed-token` if it succeeds.
+- Only if no raw token can be obtained does the proxy reject WebSocket/API callers with `401 Unauthorized` (or redirect browser `Accept: text/html` requests to the dashboard login page).
+- This ensures the workspace always receives a fresh, verifiable token when required.
 
 ---
 

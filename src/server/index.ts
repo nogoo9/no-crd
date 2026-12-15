@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import rateLimit from "@fastify/rate-limit";
@@ -6,13 +7,26 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import fastify, { type FastifyInstance } from "fastify";
 import { config } from "~/config/index.js";
-import { initK8sContext, type K8sContext } from "~/k8s/index.js";
+import type { TrustProxyConfig } from "~/config/server.js";
+import {
+	DEFAULT_NAMESPACE,
+	getActiveSiblingPodIps,
+	getSessionKey,
+	initK8sContext,
+	type K8sContext,
+	MODE,
+	normalizeIp,
+	resolveNamespace,
+	resolveSessionSecret,
+	resolveSessionSecretFromEnvOrStore,
+	resolveSessionSecretWithPeers,
+} from "~/k8s/index.js";
 import { createMcpServer } from "~/mcp/server.js";
 import { registerUiApp } from "~/ui/index.js";
 import { registerAuthHooks } from "./auth.js";
 import {
+	buildOAuthProtectedResourceMetadata,
 	getBasePrefix,
-	getRequestHostAndProto,
 	setCorsHeaders,
 	uuidv7,
 } from "./helpers.js";
@@ -43,7 +57,18 @@ let globalTransport: WebStandardStreamableHTTPServerTransport | null = null;
 let globalIsStateless = false;
 let globalK8sContext: K8sContext | null = null;
 export let globalApp: FastifyInstance | null = null;
+export let globalInternalApp: FastifyInstance | null = null;
 let globalAppPort = 0;
+let sessionKeyReadyPromise: Promise<void> | null = null;
+
+/**
+ * Waits for the background session-key resolution started by `startHttpServer()` to finish.
+ */
+export async function waitForSessionKeyResolution(): Promise<void> {
+	if (sessionKeyReadyPromise) {
+		await sessionKeyReadyPromise;
+	}
+}
 
 /**
  * Retrieves the global Kubernetes context. If it hasn't been initialized yet,
@@ -60,19 +85,50 @@ function getK8sContext(): K8sContext {
 
 import { sessionManager } from "./sse.js";
 
+export type McpTransportResolution =
+	| {
+			ok: true;
+			server: McpServer;
+			transport: WebStandardStreamableHTTPServerTransport;
+			isStateless: boolean;
+	  }
+	| {
+			ok: false;
+			status: 400 | 401 | 403 | 404 | 405;
+			message: string;
+			allow?: string;
+	  };
+
 /**
- * Creates a fresh MCP server + transport pair.
+ * Resolves or creates an MCP server + transport pair for an incoming MCP request.
  *
  * Per the MCP SDK contract, each McpServer can only be connected to one
- * transport. We follow the official "getServer()" factory pattern:
- * every session (or request in stateless mode) gets its own instance.
+ * transport. In stateful mode, existing sessions validate `mcp-session-id`
+ * and caller `ownerSub` ownership before returning the session without allocating
+ * throwaway instances.
  */
-async function getMcpServerAndTransport(req: Request): Promise<{
-	server: McpServer;
-	transport: WebStandardStreamableHTTPServerTransport;
-}> {
-	// ── Stateless mode: fresh server + transport per request ──────────────
+async function getMcpServerAndTransport(
+	req: Request,
+	ownerSub?: string,
+): Promise<McpTransportResolution> {
+	if (config.auth.enabled && !ownerSub) {
+		return {
+			ok: false,
+			status: 401,
+			message: "Unauthorized: Missing authenticated user identity",
+		};
+	}
+
+	// ── Stateless mode: fresh server + transport per POST request ─────────
 	if (globalIsStateless) {
+		if (req.method !== "POST") {
+			return {
+				ok: false,
+				status: 405,
+				message: "Method Not Allowed: Stateless MCP mode only supports POST",
+				allow: "POST",
+			};
+		}
 		logger.debug(
 			"Stateless mode enabled. Creating a new MCP Server and Transport instance.",
 		);
@@ -83,31 +139,82 @@ async function getMcpServerAndTransport(req: Request): Promise<{
 			enableJsonResponse: true,
 		});
 		await server.connect(transport);
-		return { server, transport };
+		return { ok: true, server, transport, isStateless: true };
 	}
 
 	// ── Test mode: injected transport via resetMcpServer() ────────────────
 	if (globalTransport) {
 		if (!globalTransport.sessionId) {
-			// First call — create a server and connect it to the injected transport
 			const server = await createMcpServer(getK8sContext());
 			registerUiApp(server, DIST_DIR);
 			await server.connect(globalTransport);
-			return { server, transport: globalTransport };
+			return {
+				ok: true,
+				server,
+				transport: globalTransport,
+				isStateless: false,
+			};
 		}
 		const existing = sessionManager.get(globalTransport.sessionId);
-		if (existing) return existing;
-		// Fallback: create fresh
+		if (existing) {
+			if (
+				config.auth.enabled &&
+				(!existing.ownerSub || existing.ownerSub !== ownerSub)
+			) {
+				return {
+					ok: false,
+					status: 403,
+					message: "Forbidden: Session belongs to another user",
+				};
+			}
+			return {
+				ok: true,
+				server: existing.server,
+				transport: existing.transport,
+				isStateless: false,
+			};
+		}
 		const server = await createMcpServer(getK8sContext());
 		registerUiApp(server, DIST_DIR);
 		await server.connect(globalTransport);
-		return { server, transport: globalTransport };
+		return { ok: true, server, transport: globalTransport, isStateless: false };
 	}
 
 	// ── Stateful mode: session-based server instances ─────────────────────
 	const sessionId = req.headers.get("mcp-session-id");
-	if (sessionId && sessionManager.has(sessionId)) {
-		return sessionManager.get(sessionId)!;
+	if (sessionId) {
+		const existing = sessionManager.get(sessionId);
+		if (!existing) {
+			return {
+				ok: false,
+				status: 404,
+				message: "Session not found",
+			};
+		}
+		if (
+			config.auth.enabled &&
+			(!existing.ownerSub || existing.ownerSub !== ownerSub)
+		) {
+			return {
+				ok: false,
+				status: 403,
+				message: "Forbidden: Session belongs to another user",
+			};
+		}
+		return {
+			ok: true,
+			server: existing.server,
+			transport: existing.transport,
+			isStateless: false,
+		};
+	}
+
+	if (req.method !== "POST") {
+		return {
+			ok: false,
+			status: 400,
+			message: "Bad Request: Mcp-Session-Id header is required",
+		};
 	}
 
 	logger.info("Creating new stateful session transport.");
@@ -118,7 +225,12 @@ async function getMcpServerAndTransport(req: Request): Promise<{
 		sessionIdGenerator: () => uuidv7(),
 		enableJsonResponse: true,
 		onsessioninitialized: (sessId) => {
-			sessionManager.set(sessId, { server, transport });
+			sessionManager.set(sessId, {
+				server,
+				transport,
+				ownerSub,
+				lastActivityAt: Date.now(),
+			});
 		},
 		onsessionclosed: (sessId) => {
 			void sessionManager.closeSession(sessId);
@@ -126,7 +238,7 @@ async function getMcpServerAndTransport(req: Request): Promise<{
 	});
 
 	await server.connect(transport);
-	return { server, transport };
+	return { ok: true, server, transport, isStateless: false };
 }
 
 /**
@@ -153,6 +265,116 @@ export async function resetMcpServer(
 		globalApp = null;
 		globalAppPort = 0;
 	}
+	if (globalInternalApp) {
+		try {
+			await globalInternalApp.close();
+		} catch (_) {}
+		globalInternalApp = null;
+	}
+	sessionKeyReadyPromise = null;
+}
+
+/**
+ * Creates the pod-internal Fastify application hosting only `/internal/session-key`
+ * on `INTERNAL_PORT` (ADR-003). Never exposed via public Service/Ingress.
+ */
+export async function createInternalApp(deps: {
+	getK8sContext: () => K8sContext;
+}): Promise<FastifyInstance> {
+	const app = fastify({
+		logger: false,
+		trustProxy: false,
+	});
+
+	await app.register(rateLimit, {
+		global: true,
+		max: config.server.rateLimitMax,
+		timeWindow: config.server.rateLimitWindow,
+		keyGenerator: (request) =>
+			request.raw?.socket?.remoteAddress || request.ip || "127.0.0.1",
+	});
+
+	if (app.server && !(app.server as any).closeIdleConnections) {
+		(app.server as any).closeIdleConnections = () => {};
+	}
+
+	app.get("/internal/session-key", async (request, reply) => {
+		for (const key of Object.keys(request.headers)) {
+			const lower = key.toLowerCase();
+			if (
+				lower === "forwarded" ||
+				lower === "via" ||
+				lower === "x-real-ip" ||
+				lower.startsWith("x-forwarded-")
+			) {
+				return reply.status(403).send({
+					error: "Forbidden",
+					message: "Proxied requests are not allowed on internal endpoint",
+				});
+			}
+		}
+
+		const internalHeader = request.headers["x-nogoo9-internal"];
+		const ns = resolveNamespace(undefined, MODE, DEFAULT_NAMESPACE);
+		if (typeof internalHeader !== "string") {
+			return reply.status(403).send({
+				error: "Forbidden",
+				message: "Unauthorized peer request",
+			});
+		}
+
+		const headerBuf = Buffer.from(internalHeader, "utf8");
+		const nsBuf = Buffer.from(ns, "utf8");
+		if (
+			headerBuf.length !== nsBuf.length ||
+			!timingSafeEqual(headerBuf, nsBuf)
+		) {
+			return reply.status(403).send({
+				error: "Forbidden",
+				message: "Unauthorized peer request",
+			});
+		}
+
+		const key = getSessionKey();
+		if (!key) {
+			return reply.status(503).send({
+				error: "Service Unavailable",
+				message: "Session key not resolved yet",
+			});
+		}
+
+		const k8sCtx = deps.getK8sContext();
+		if (!k8sCtx?.coreApi) {
+			return reply.status(503).send({
+				error: "Service Unavailable",
+				message: "Kubernetes API unavailable for peer verification",
+			});
+		}
+
+		const remoteAddr = normalizeIp(request.raw?.socket?.remoteAddress);
+		let allowedIps: Set<string>;
+		try {
+			allowedIps = await getActiveSiblingPodIps(k8sCtx.coreApi, ns, {
+				candidateIp: remoteAddr,
+			});
+		} catch {
+			return reply.status(503).send({
+				error: "Service Unavailable",
+				message: "Failed to verify sibling pod IP",
+			});
+		}
+
+		if (!remoteAddr || !allowedIps.has(remoteAddr)) {
+			return reply.status(403).send({
+				error: "Forbidden",
+				message: "Caller IP is not an active sibling pod",
+			});
+		}
+
+		return { key };
+	});
+
+	return app;
 }
 
 /**
@@ -162,9 +384,14 @@ export async function createFastifyApp(options?: {
 	cert?: string;
 	key?: string;
 	ca?: string;
+	trustProxy?: TrustProxyConfig;
+	skipSessionKeyResolution?: boolean;
 }): Promise<any> {
+	const resolvedTrustProxy = options?.trustProxy ?? config.server.trustProxy;
 	const serverOptions: any = {
 		logger: false,
+		trustProxy: resolvedTrustProxy,
+		bodyLimit: 50 * 1024 * 1024,
 	};
 	if (options?.cert && options?.key) {
 		serverOptions.https = {
@@ -174,19 +401,12 @@ export async function createFastifyApp(options?: {
 		};
 	}
 	const app = fastify(serverOptions);
+	(app as any).trustProxyConfig = resolvedTrustProxy;
 
 	await app.register(rateLimit, {
 		global: false,
-		keyGenerator: (request) => {
-			const forwardedFor = request.headers["x-forwarded-for"];
-			const ip = Array.isArray(forwardedFor)
-				? forwardedFor[0]
-				: forwardedFor ||
-					request.ip ||
-					request.raw?.socket?.remoteAddress ||
-					"127.0.0.1";
-			return ip;
-		},
+		keyGenerator: (request) =>
+			request.ip || request.raw?.socket?.remoteAddress || "127.0.0.1",
 	});
 
 	registerUpgradeHandler(app, { getK8sContext });
@@ -195,48 +415,20 @@ export async function createFastifyApp(options?: {
 		(app.server as any).closeIdleConnections = () => {};
 	}
 
-	// Internal peer session-key sharing endpoint (ADR-003)
-	app.get("/internal/session-key", async (request, reply) => {
-		const internalHeader = request.headers["x-nogoo9-internal"];
-		const { resolveNamespace, DEFAULT_NAMESPACE, MODE } = await import(
-			"~/k8s/index.js"
-		);
-		const ns = resolveNamespace(undefined, MODE, DEFAULT_NAMESPACE);
-
-		if (!internalHeader || internalHeader !== ns) {
-			reply.status(403);
-			return reply.send({
-				error: "Forbidden",
-				message: "Unauthorized peer request",
+	// Resolve session secret key for cookie signing/encryption unless caller already handled it
+	if (!options?.skipSessionKeyResolution) {
+		try {
+			const k8sCtx = getK8sContext();
+			await resolveSessionSecret(
+				k8sCtx ? k8sCtx.coreApi : null,
+				config.k8s.namespace,
+				config.server.internalPort,
+			);
+		} catch (err) {
+			logger.warn("Failed to resolve session secret key: {error}", {
+				error: err,
 			});
 		}
-
-		const { getSessionKey } = await import("~/k8s/index.js");
-		const key = getSessionKey();
-		if (!key) {
-			reply.status(500);
-			return reply.send({
-				error: "Internal Server Error",
-				message: "Session key not resolved yet",
-			});
-		}
-
-		return { key };
-	});
-
-	// Resolve session secret key for cookie signing/encryption
-	try {
-		const { resolveSessionSecret } = await import("~/k8s/index.js");
-		const k8sCtx = getK8sContext();
-		await resolveSessionSecret(
-			k8sCtx ? k8sCtx.coreApi : null,
-			config.k8s.namespace,
-			3000,
-		);
-	} catch (err) {
-		logger.warn("Failed to resolve session secret key: {error}", {
-			error: err,
-		});
 	}
 
 	const basePrefix = getBasePrefix();
@@ -254,38 +446,64 @@ export async function createFastifyApp(options?: {
 			pathname === "/.well-known/oauth-protected-resource" ||
 			pathname.startsWith("/.well-known/oauth-protected-resource/")
 		) {
-			const { host, proto } = getRequestHostAndProto(request);
 			const suffix = pathname.startsWith(
 				"/.well-known/oauth-protected-resource/",
 			)
 				? pathname.substring("/.well-known/oauth-protected-resource".length)
 				: basePrefix;
-			const resourceUrl = `${proto}://${host}${suffix}`;
-			const authIssuer = config.auth.issuer;
-			const scopesSupported = new Set<string>();
-			if (config.auth.requiredReadScope) {
-				scopesSupported.add(config.auth.requiredReadScope);
-			}
-			if (config.auth.requiredWriteScope) {
-				scopesSupported.add(config.auth.requiredWriteScope);
-			}
-			if (scopesSupported.size === 0) {
-				scopesSupported.add("mcp");
-			}
-
 			setCorsHeaders(reply);
-			reply.status(200).send({
-				resource: resourceUrl,
-				authorization_servers: authIssuer ? [authIssuer] : [],
-				scopes_supported: Array.from(scopesSupported),
-				bearer_methods_supported: ["header"],
-			});
+			reply
+				.status(200)
+				.send(buildOAuthProtectedResourceMetadata(request, suffix));
 			return;
 		}
-		if (url.includes("/docs/") && (url.includes("%2e") || url.includes(".."))) {
-			reply.status(403);
-			reply.send("Forbidden");
-			return;
+		const relativePath =
+			basePrefix &&
+			(pathname === basePrefix || pathname.startsWith(`${basePrefix}/`))
+				? pathname.slice(basePrefix.length) || "/"
+				: pathname;
+		const lowerDocPath = relativePath.toLowerCase();
+		if (lowerDocPath === "/docs" || lowerDocPath.startsWith("/docs/")) {
+			const hasRawDanger = (val: string) => {
+				const l = val.toLowerCase();
+				return (
+					l.includes("%2e") ||
+					l.includes("%2f") ||
+					l.includes("%5c") ||
+					val.includes("\\") ||
+					/[\r\n\0]/.test(val) ||
+					/(^|\/)\.\.(\/|$)/.test(val)
+				);
+			};
+			let hasTraversal = hasRawDanger(relativePath);
+			if (!hasTraversal) {
+				let current = relativePath;
+				for (let pass = 0; pass < 3; pass++) {
+					if (!/%[0-9a-f]{2}/i.test(current)) break;
+					let next: string;
+					try {
+						next = decodeURIComponent(current);
+					} catch {
+						if (pass === 0) {
+							reply.status(400);
+							reply.send("Bad Request");
+							return;
+						}
+						break;
+					}
+					if (next === current) break;
+					if (hasRawDanger(next)) {
+						hasTraversal = true;
+						break;
+					}
+					current = next;
+				}
+			}
+			if (hasTraversal) {
+				reply.status(403);
+				reply.send("Forbidden");
+				return;
+			}
 		}
 		done();
 	});
@@ -306,6 +524,15 @@ export async function createFastifyApp(options?: {
 	return app;
 }
 
+const STRIPPED_UNTRUSTED_PROXY_HEADERS = new Set([
+	"forwarded",
+	"x-real-ip",
+	"x-forwarded-host",
+	"x-forwarded-proto",
+	"x-forwarded-for",
+	"x-forwarded-port",
+]);
+
 /**
  * Core runtime-agnostic web request handler.
  */
@@ -314,7 +541,7 @@ export async function handleWebRequest(
 	_serverInstance?: any,
 ): Promise<Response> {
 	if (!globalApp) {
-		globalApp = await createFastifyApp();
+		globalApp = await createFastifyApp({ trustProxy: "loopback" });
 		await (globalApp as any).listen({ port: 0, host: "127.0.0.1" });
 		const address = (globalApp as any).server.address();
 		globalAppPort = typeof address === "string" ? 0 : address?.port || 0;
@@ -323,11 +550,26 @@ export async function handleWebRequest(
 	const urlObj = new URL(req.url);
 	const destUrl = `http://127.0.0.1:${globalAppPort}${urlObj.pathname}${urlObj.search}`;
 
+	const trustProxy = config.server.trustProxy;
+	const stripUntrustedProxyHeaders =
+		!trustProxy ||
+		trustProxy === "0" ||
+		(typeof trustProxy === "string" &&
+			trustProxy.trim().toLowerCase() === "false");
+
 	const plainHeaders: Record<string, string> = {};
 	req.headers.forEach((value, key) => {
-		if (key.toLowerCase() !== "connection") {
-			plainHeaders[key] = value;
+		const lowerKey = key.toLowerCase();
+		if (lowerKey === "connection") {
+			return;
 		}
+		if (
+			stripUntrustedProxyHeaders &&
+			STRIPPED_UNTRUSTED_PROXY_HEADERS.has(lowerKey)
+		) {
+			return;
+		}
+		plainHeaders[key] = value;
 	});
 
 	if (!plainHeaders["x-forwarded-host"] && urlObj.host) {
@@ -355,11 +597,23 @@ export async function startHttpServer(
 ): Promise<void> {
 	const PORT = config.server.port;
 	const HOST = config.server.host;
+	const INTERNAL_PORT = config.server.internalPort;
+
+	if (INTERNAL_PORT === PORT) {
+		throw new Error(
+			`Invalid port configuration: INTERNAL_PORT (${INTERNAL_PORT}) must not equal PORT (${PORT}).`,
+		);
+	}
 
 	if (config.auth.enabled) {
 		logger.warn(
 			"Authentication engine is enabled. Note: MCP Authentication and Routing Proxy are experimental features and likely to change in the next version.",
 		);
+		if (!config.auth.verificationRequired) {
+			logger.warn(
+				"SECURITY WARNING: AUTH_ENABLED=true with JWT_VERIFICATION_REQUIRED=false! JWT signatures will NOT be verified — do NOT use this configuration in production.",
+			);
+		}
 	}
 
 	if (customK8sContext) {
@@ -381,19 +635,17 @@ export async function startHttpServer(
 		logger.info("Kubernetes API connectivity verified.");
 
 		// Run startup workspace upgrade reconciliation scan
-		const { reconcileUpgradingWorkspaces } = await import(
+		const { reconcileStartupWorkspaces } = await import(
 			"~/mcp/spawner/index.js"
 		);
-		reconcileUpgradingWorkspaces(k8sCtx, config.k8s.namespace).catch(
-			(recErr) => {
-				logger.error(
-					"Failed to run startup workspace upgrade reconciliation: {error}",
-					{
-						error: recErr,
-					},
-				);
-			},
-		);
+		reconcileStartupWorkspaces(k8sCtx).catch((recErr) => {
+			logger.error(
+				"Failed to run startup workspace upgrade reconciliation: {error}",
+				{
+					error: recErr,
+				},
+			);
+		});
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
 		logger.error(
@@ -458,25 +710,69 @@ export async function startHttpServer(
 		cert: certData,
 		key: keyData,
 		ca: caData,
+		skipSessionKeyResolution: true,
 	});
 
 	await (globalApp as any).listen({ port: PORT, host: HOST });
+
+	const boundAddress = (globalApp as any).server?.address?.();
+	const boundPort =
+		typeof boundAddress === "object" && boundAddress?.port
+			? boundAddress.port
+			: PORT;
 
 	const protocol = certData && keyData ? "https" : "http";
 	logger.info("nogoo9-mcp listening on {protocol}://{host}:{port}", {
 		protocol,
 		host: HOST,
-		port: PORT,
+		port: boundPort,
 	});
 	logger.info("  MCP: {protocol}://{host}:{port}/mcp", {
 		protocol,
 		host: HOST,
-		port: PORT,
+		port: boundPort,
+	});
+
+	// Resolve session key in the background after public listen() so /healthz actively
+	// serves 503 until getSessionKey() resolves (ADR-022).
+	sessionKeyReadyPromise = (async () => {
+		const fromStore = await resolveSessionSecretFromEnvOrStore(
+			k8sCtx.coreApi,
+			config.k8s.namespace,
+		);
+		if (!fromStore) {
+			await resolveSessionSecretWithPeers(
+				k8sCtx.coreApi,
+				config.k8s.namespace,
+				INTERNAL_PORT,
+				async () => {
+					globalInternalApp = await createInternalApp({ getK8sContext });
+					await (globalInternalApp as any).listen({
+						port: INTERNAL_PORT,
+						host: HOST,
+					});
+					logger.info(
+						"Internal peer listener listening on http://{host}:{port}",
+						{ host: HOST, port: INTERNAL_PORT },
+					);
+				},
+			);
+		}
+	})().catch((err) => {
+		logger.error(
+			"Failed to resolve session secret key in background: {error}",
+			{
+				error: err,
+			},
+		);
 	});
 
 	process.on("SIGTERM", async () => {
 		if (globalApp) {
 			await globalApp.close();
+		}
+		if (globalInternalApp) {
+			await globalInternalApp.close();
 		}
 		process.exit(0);
 	});

@@ -1,149 +1,14 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import * as k8s from "@kubernetes/client-node";
-import { initK8sContext } from "./client.js";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type * as k8s from "@kubernetes/client-node";
+import { createFakeK8s, type FakeK8s } from "~/test-utils/index.js";
 import {
 	checkPermission,
 	clearPermissionCache,
 	evaluatePermissions,
+	PERMISSION_CACHE_TTL_MS,
+	REQUIRED_PERMISSIONS,
 } from "./permissions.js";
 
-const mockCreateSelfSubjectAccessReview = mock();
-const mockAuthApi = {
-	createSelfSubjectAccessReview: mockCreateSelfSubjectAccessReview,
-} as any;
-
-describe("Permissions Module", () => {
-	let testKc: k8s.KubeConfig;
-	let k8sContext: any;
-	let originalMakeApiClient: any;
-
-	beforeEach(() => {
-		mockCreateSelfSubjectAccessReview.mockReset();
-		testKc = new k8s.KubeConfig();
-		testKc.loadFromString(`
-apiVersion: v1
-clusters:
-- cluster:
-    server: https://localhost:8443
-  name: test-cluster
-contexts:
-- context:
-    cluster: test-cluster
-    user: test-user
-  name: test-context
-current-context: test-context
-kind: Config
-preferences: {}
-users:
-- name: test-user
-  user:
-    token: test-token
-`);
-		originalMakeApiClient = testKc.makeApiClient;
-		testKc.makeApiClient = (apiClass: any) => {
-			if (apiClass === k8s.AuthorizationV1Api) {
-				return mockAuthApi;
-			}
-			return originalMakeApiClient.call(testKc, apiClass);
-		};
-		k8sContext = initK8sContext(testKc);
-	});
-
-	afterEach(() => {
-		clearPermissionCache();
-	});
-
-	test("checkPermission returns true when allowed", async () => {
-		mockCreateSelfSubjectAccessReview.mockResolvedValue({
-			status: { allowed: true },
-		});
-
-		const allowed = await checkPermission(
-			mockAuthApi,
-			"list",
-			"pods",
-			"default",
-		);
-		expect(allowed).toBe(true);
-		expect(mockCreateSelfSubjectAccessReview).toHaveBeenCalledTimes(1);
-	});
-
-	test("checkPermission returns false when denied", async () => {
-		mockCreateSelfSubjectAccessReview.mockResolvedValue({
-			status: { allowed: false },
-		});
-
-		const allowed = await checkPermission(
-			mockAuthApi,
-			"list",
-			"pods",
-			"default",
-		);
-		expect(allowed).toBe(false);
-	});
-
-	test("checkPermission returns false on exception", async () => {
-		mockCreateSelfSubjectAccessReview.mockRejectedValue(
-			new Error("Network Error"),
-		);
-
-		const allowed = await checkPermission(
-			mockAuthApi,
-			"list",
-			"pods",
-			"default",
-		);
-		expect(allowed).toBe(false);
-	});
-
-	test("evaluatePermissions returns correct enabled/disabled lists", async () => {
-		mockCreateSelfSubjectAccessReview.mockImplementation(
-			(args: {
-				body: {
-					spec: { resourceAttributes: { verb: string; resource: string } };
-				};
-			}) => {
-				const { resource } = args.body.spec.resourceAttributes;
-				// Grant pods permissions, deny configmaps permissions
-				if (resource === "pods" || resource === "namespaces") {
-					return Promise.resolve({ status: { allowed: true } });
-				}
-				return Promise.resolve({ status: { allowed: false } });
-			},
-		);
-
-		const report = await evaluatePermissions(
-			k8sContext,
-			"test-ns",
-			"cluster",
-			true,
-		);
-		expect(report.configuredFlags.mode).toBe("cluster");
-		expect(report.configuredFlags.namespace).toBe("test-ns");
-		expect(report.permissions.pods?.list).toBe(true);
-		expect(report.permissions.configmaps?.create).toBe(false);
-
-		// Pod tools should be enabled
-		expect(report.enabledTools).toContain("list_pods");
-		expect(report.enabledTools).toContain("get_pod");
-
-		// Template read tools should be enabled (graceful ConfigMap fallback — see ADR-010)
-		expect(report.enabledTools).toContain("list_templates");
-		expect(report.enabledTools).toContain("get_template");
-
-		// Template write tools should be disabled (require ConfigMap write access)
-		expect(report.disabledTools).toContain("create_template");
-		expect(report.disabledTools).toContain("update_template");
-		expect(report.disabledTools).toContain("delete_template");
-	});
-});
-
-// ─── Permission Denial Matrix ─────────────────────────────────────────────────
-
-/**
- * Diagnostic tools that are ALWAYS enabled regardless of RBAC.
- * These must never appear in disabledTools.
- */
 const ALWAYS_ENABLED = [
 	"list_registry_images",
 	"current_namespace",
@@ -153,26 +18,8 @@ const ALWAYS_ENABLED = [
 	"get_template",
 ];
 
-/** All RBAC-gated tools from REQUIRED_PERMISSIONS. */
-const ALL_RBAC_TOOLS = [
-	"list_pods",
-	"get_pod",
-	"create_pod",
-	"delete_pod",
-	"patch_pod",
-	"get_pod_logs",
-	"list_namespaces",
-	"create_template",
-	"update_template",
-	"delete_template",
-	"create_pod_from_template",
-	"list_workspaces",
-	"spawn_workspace",
-	"stop_workspace",
-	"get_workspace",
-];
+const ALL_RBAC_TOOLS = Object.keys(REQUIRED_PERMISSIONS);
 
-/** Tools that require pod permissions (any verb on pods or pods/log). */
 const POD_TOOLS = [
 	"list_pods",
 	"get_pod",
@@ -184,252 +31,497 @@ const POD_TOOLS = [
 	"spawn_workspace",
 	"stop_workspace",
 	"get_workspace",
+	"get_workspace_events",
+	"upgrade_workspace",
+	"upgrade_all_workspaces",
 ];
 
-/** Tools that require configmap write permissions. */
 const CONFIGMAP_WRITE_TOOLS = [
 	"create_template",
 	"update_template",
 	"delete_template",
 ];
 
-describe("Permission denial matrix", () => {
-	let testKc: k8s.KubeConfig;
-	let k8sContext: any;
-	let originalMakeApiClient: any;
+describe("Permissions Module", () => {
+	const originalDisableEnv = process.env.DISABLE_PERMISSION_CHECKS;
+	const realDateNow = Date.now;
 
 	beforeEach(() => {
-		mockCreateSelfSubjectAccessReview.mockReset();
-		testKc = new k8s.KubeConfig();
-		testKc.loadFromString(`
-apiVersion: v1
-clusters:
-- cluster:
-    server: https://localhost:8443
-  name: test-cluster
-contexts:
-- context:
-    cluster: test-cluster
-    user: test-user
-  name: test-context
-current-context: test-context
-kind: Config
-preferences: {}
-users:
-- name: test-user
-  user:
-    token: test-token
-`);
-		originalMakeApiClient = testKc.makeApiClient;
-		testKc.makeApiClient = (apiClass: any) => {
-			if (apiClass === k8s.AuthorizationV1Api) {
-				return mockAuthApi;
-			}
-			return originalMakeApiClient.call(testKc, apiClass);
-		};
-		k8sContext = initK8sContext(testKc);
-	});
-
-	afterEach(() => {
+		delete process.env.DISABLE_PERMISSION_CHECKS;
 		clearPermissionCache();
 	});
 
-	test("all permissions granted → all tools enabled", async () => {
-		mockCreateSelfSubjectAccessReview.mockResolvedValue({
-			status: { allowed: true },
+	afterEach(() => {
+		Date.now = realDateNow;
+		clearPermissionCache();
+		if (originalDisableEnv !== undefined) {
+			process.env.DISABLE_PERMISSION_CHECKS = originalDisableEnv;
+		} else {
+			delete process.env.DISABLE_PERMISSION_CHECKS;
+		}
+	});
+
+	describe("checkPermission", () => {
+		test("returns true when allowed and false when denied via FakeK8s rbacRules", async () => {
+			const fake = createFakeK8s({
+				rbacRules: [
+					{
+						verb: "list",
+						resource: "pods",
+						namespace: "default",
+						allowed: true,
+					},
+					{
+						verb: "delete",
+						resource: "pods",
+						namespace: "default",
+						allowed: false,
+					},
+				],
+			});
+
+			expect(
+				await checkPermission(fake.authApi, "list", "pods", "default"),
+			).toBe(true);
+			expect(
+				await checkPermission(fake.authApi, "delete", "pods", "default"),
+			).toBe(false);
+			expect(
+				fake.operations.filter(
+					(op) => op.op === "createSelfSubjectAccessReview",
+				),
+			).toHaveLength(2);
 		});
 
-		const report = await evaluatePermissions(
-			k8sContext,
-			"test-ns",
-			"cluster",
-			true,
-		);
+		test("sends subresource on pods/log and omits namespace on cluster-scoped namespaces", async () => {
+			const fake = createFakeK8s({
+				rbacRules: [
+					{
+						verb: "get",
+						resource: "pods/log",
+						namespace: "ns-1",
+						allowed: true,
+					},
+					{ verb: "list", resource: "namespaces", allowed: true },
+				],
+			});
 
-		// All RBAC tools should be enabled
-		for (const tool of ALL_RBAC_TOOLS) {
-			expect(report.enabledTools).toContain(tool);
-		}
-		// Diagnostic tools always enabled
-		for (const tool of ALWAYS_ENABLED) {
-			expect(report.enabledTools).toContain(tool);
-		}
-		expect(report.disabledTools).toHaveLength(0);
-	});
+			expect(
+				await checkPermission(fake.authApi, "get", "pods", "ns-1", "log"),
+			).toBe(true);
+			expect(
+				await checkPermission(fake.authApi, "list", "namespaces", "ns-1"),
+			).toBe(true);
 
-	test("pods denied → pod/workspace tools disabled, template tools enabled", async () => {
-		mockCreateSelfSubjectAccessReview.mockImplementation(
-			(args: {
-				body: {
-					spec: {
-						resourceAttributes: { verb: string; resource: string };
-					};
-				};
-			}) => {
-				const { resource } = args.body.spec.resourceAttributes;
-				// Deny all pod-related resources
-				if (resource === "pods" || resource === "pods/log") {
-					return Promise.resolve({ status: { allowed: false } });
-				}
-				return Promise.resolve({ status: { allowed: true } });
-			},
-		);
+			const ssarCalls = fake.operations
+				.filter((op) => op.op === "createSelfSubjectAccessReview")
+				.map(
+					(op) =>
+						(
+							op.args as {
+								body: {
+									spec: { resourceAttributes: k8s.V1ResourceAttributes };
+								};
+							}
+						).body.spec.resourceAttributes,
+				);
 
-		const report = await evaluatePermissions(
-			k8sContext,
-			"test-ns",
-			"cluster",
-			true,
-		);
-
-		// Pod tools should be disabled
-		for (const tool of POD_TOOLS) {
-			expect(report.disabledTools).toContain(tool);
-		}
-		// create_pod_from_template requires pods/create too
-		expect(report.disabledTools).toContain("create_pod_from_template");
-
-		// Template write tools should be enabled (configmaps are allowed)
-		for (const tool of CONFIGMAP_WRITE_TOOLS) {
-			expect(report.enabledTools).toContain(tool);
-		}
-
-		// Diagnostic tools always enabled
-		for (const tool of ALWAYS_ENABLED) {
-			expect(report.enabledTools).toContain(tool);
-		}
-	});
-
-	test("configmaps denied → template write tools disabled, pod tools enabled, template read still works (ADR-010)", async () => {
-		mockCreateSelfSubjectAccessReview.mockImplementation(
-			(args: {
-				body: {
-					spec: {
-						resourceAttributes: { verb: string; resource: string };
-					};
-				};
-			}) => {
-				const { resource } = args.body.spec.resourceAttributes;
-				if (resource === "configmaps") {
-					return Promise.resolve({ status: { allowed: false } });
-				}
-				return Promise.resolve({ status: { allowed: true } });
-			},
-		);
-
-		const report = await evaluatePermissions(
-			k8sContext,
-			"test-ns",
-			"cluster",
-			true,
-		);
-
-		// Template write tools should be disabled
-		for (const tool of CONFIGMAP_WRITE_TOOLS) {
-			expect(report.disabledTools).toContain(tool);
-		}
-		// create_pod_from_template requires configmaps/get
-		expect(report.disabledTools).toContain("create_pod_from_template");
-
-		// Template read tools still enabled via local fallback (ADR-010)
-		expect(report.enabledTools).toContain("list_templates");
-		expect(report.enabledTools).toContain("get_template");
-
-		// Pod tools should be enabled
-		for (const tool of POD_TOOLS) {
-			expect(report.enabledTools).toContain(tool);
-		}
-
-		// Diagnostic tools always enabled
-		for (const tool of ALWAYS_ENABLED) {
-			expect(report.enabledTools).toContain(tool);
-		}
-	});
-
-	test("namespaces denied → only list_namespaces disabled", async () => {
-		mockCreateSelfSubjectAccessReview.mockImplementation(
-			(args: {
-				body: {
-					spec: {
-						resourceAttributes: { verb: string; resource: string };
-					};
-				};
-			}) => {
-				const { resource } = args.body.spec.resourceAttributes;
-				if (resource === "namespaces") {
-					return Promise.resolve({ status: { allowed: false } });
-				}
-				return Promise.resolve({ status: { allowed: true } });
-			},
-		);
-
-		const report = await evaluatePermissions(
-			k8sContext,
-			"test-ns",
-			"cluster",
-			true,
-		);
-
-		expect(report.disabledTools).toContain("list_namespaces");
-		// Only list_namespaces should be disabled
-		expect(report.disabledTools).toHaveLength(1);
-
-		// Everything else should be enabled
-		for (const tool of ALWAYS_ENABLED) {
-			expect(report.enabledTools).toContain(tool);
-		}
-	});
-
-	test("all permissions denied → only diagnostic tools remain", async () => {
-		mockCreateSelfSubjectAccessReview.mockResolvedValue({
-			status: { allowed: false },
+			expect(ssarCalls[0]).toEqual({
+				verb: "get",
+				resource: "pods",
+				subresource: "log",
+				namespace: "ns-1",
+			});
+			expect(ssarCalls[1]).toEqual({
+				verb: "list",
+				resource: "namespaces",
+			});
+			expect(ssarCalls[1].namespace).toBeUndefined();
 		});
 
-		const report = await evaluatePermissions(
-			k8sContext,
-			"test-ns",
-			"cluster",
-			true,
-		);
+		test("returns false on network or API exception", async () => {
+			const fake = createFakeK8s();
+			fake.injectFault("createSelfSubjectAccessReview", {
+				network: "ECONNREFUSED",
+				times: 1,
+			});
 
-		// All RBAC tools should be disabled
-		for (const tool of ALL_RBAC_TOOLS) {
-			expect(report.disabledTools).toContain(tool);
-		}
-
-		// Diagnostic tools always enabled
-		for (const tool of ALWAYS_ENABLED) {
-			expect(report.enabledTools).toContain(tool);
-		}
-
-		// enabledTools should contain ONLY diagnostic tools
-		expect(report.enabledTools).toHaveLength(ALWAYS_ENABLED.length);
+			const allowed = await checkPermission(
+				fake.authApi,
+				"list",
+				"pods",
+				"default",
+			);
+			expect(allowed).toBe(false);
+		});
 	});
 
-	test("K8s auth API completely unreachable → degrades same as all denied", async () => {
-		mockCreateSelfSubjectAccessReview.mockRejectedValue(
-			new Error("ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:6443"),
-		);
+	describe("Disabled Checks (DISABLE_PERMISSION_CHECKS=true)", () => {
+		test("checkPermission returns true immediately without API calls", async () => {
+			process.env.DISABLE_PERMISSION_CHECKS = "true";
+			const result = await checkPermission(
+				null as unknown as k8s.AuthorizationV1Api,
+				"create",
+				"pods",
+				"default",
+			);
+			expect(result).toBe(true);
+		});
 
-		// evaluatePermissions must NOT throw — the server must be able to boot
-		const report = await evaluatePermissions(
-			k8sContext,
-			"test-ns",
-			"cluster",
-			true,
-		);
+		test("evaluatePermissions grants all tools and pods/log without querying K8s", async () => {
+			process.env.DISABLE_PERMISSION_CHECKS = "true";
+			const fake = createFakeK8s();
+			const report = await evaluatePermissions(
+				fake.context,
+				"default",
+				"cluster",
+				true,
+			);
+			expect(report.configuredFlags.mode).toBe("cluster");
+			expect(report.configuredFlags.namespace).toBe("default");
+			expect(report.disabledTools).toEqual([]);
+			for (const tool of ALL_RBAC_TOOLS) {
+				expect(report.enabledTools).toContain(tool);
+			}
+			expect(report.permissions.pods.create).toBe(true);
+			expect(report.permissions["pods/log"].get).toBe(true);
+			expect(report.permissions.configmaps.get).toBe(true);
+			expect(fake.operations).toHaveLength(0);
+		});
+	});
 
-		// All RBAC tools should be disabled (checkPermission returns false on error)
-		for (const tool of ALL_RBAC_TOOLS) {
-			expect(report.disabledTools).toContain(tool);
+	describe("evaluatePermissions & Permission Denial Matrix", () => {
+		test("all permissions granted -> all REQUIRED_PERMISSIONS tools + diagnostic tools enabled", async () => {
+			const fake = createFakeK8s({ defaultRbacAllowed: true });
+
+			const report = await evaluatePermissions(
+				fake.context,
+				"test-ns",
+				"cluster",
+				true,
+			);
+
+			for (const tool of ALL_RBAC_TOOLS) {
+				expect(report.enabledTools).toContain(tool);
+			}
+			for (const tool of ALWAYS_ENABLED) {
+				expect(report.enabledTools).toContain(tool);
+			}
+			expect(report.disabledTools).toHaveLength(0);
+			expect(report.permissions["pods/log"]?.get).toBe(true);
+		});
+
+		test("pods denied -> pod/workspace tools & create_pod_from_template disabled, template tools enabled", async () => {
+			const fake = createFakeK8s({
+				rbacRules: (attrs) => attrs.resource !== "pods",
+			});
+
+			const report = await evaluatePermissions(
+				fake.context,
+				"test-ns",
+				"cluster",
+				true,
+			);
+
+			for (const tool of POD_TOOLS) {
+				expect(report.disabledTools).toContain(tool);
+			}
+			expect(report.disabledTools).toContain("create_pod_from_template");
+			for (const tool of CONFIGMAP_WRITE_TOOLS) {
+				expect(report.enabledTools).toContain(tool);
+			}
+			for (const tool of ALWAYS_ENABLED) {
+				expect(report.enabledTools).toContain(tool);
+			}
+		});
+
+		test("pods/log subresource denied -> only get_pod_logs disabled while get_pod remains enabled", async () => {
+			const fake = createFakeK8s({
+				rbacRules: (attrs) =>
+					!(attrs.resource === "pods" && attrs.subresource === "log"),
+			});
+
+			const report = await evaluatePermissions(
+				fake.context,
+				"test-ns",
+				"cluster",
+				true,
+			);
+
+			expect(report.permissions["pods/log"]?.get).toBe(false);
+			expect(report.permissions.pods?.get).toBe(true);
+			expect(report.disabledTools).toEqual(["get_pod_logs"]);
+			expect(report.enabledTools).toContain("get_pod");
+		});
+
+		test("aligned REQUIRED_PERMISSIONS verbs gate delete_pod, patch_pod, get_workspace, spawn/stop/events, and upgrade_workspace", async () => {
+			// Deny pods:get only -> get_pod, delete_pod, patch_pod, get_pod_logs, upgrade_workspace disabled
+			const fakeNoGet = createFakeK8s({
+				rbacRules: (attrs) =>
+					!(attrs.resource === "pods" && attrs.verb === "get"),
+			});
+			const noGetReport = await evaluatePermissions(
+				fakeNoGet.context,
+				"ns-a",
+				"cluster",
+				true,
+			);
+			expect(noGetReport.disabledTools).toEqual(
+				expect.arrayContaining([
+					"get_pod",
+					"delete_pod",
+					"patch_pod",
+					"get_pod_logs",
+					"upgrade_workspace",
+					"upgrade_all_workspaces",
+				]),
+			);
+			expect(noGetReport.enabledTools).toContain("get_workspace");
+			expect(noGetReport.enabledTools).toContain("spawn_workspace");
+			expect(noGetReport.enabledTools).toContain("stop_workspace");
+
+			// Deny pods:list only -> list_pods, list_workspaces, get_workspace, spawn/stop/events, upgrade_workspace, upgrade_all_workspaces disabled
+			clearPermissionCache();
+			const fakeNoList = createFakeK8s({
+				rbacRules: (attrs) =>
+					!(attrs.resource === "pods" && attrs.verb === "list"),
+			});
+			const noListReport = await evaluatePermissions(
+				fakeNoList.context,
+				"ns-a",
+				"cluster",
+				true,
+			);
+			expect(noListReport.disabledTools).toEqual(
+				expect.arrayContaining([
+					"list_pods",
+					"list_workspaces",
+					"get_workspace",
+					"spawn_workspace",
+					"stop_workspace",
+					"get_workspace_events",
+					"upgrade_workspace",
+					"upgrade_all_workspaces",
+				]),
+			);
+
+			// Deny pods:patch only -> patch_pod and upgrade_workspace disabled
+			clearPermissionCache();
+			const fakeNoPatch = createFakeK8s({
+				rbacRules: (attrs) =>
+					!(attrs.resource === "pods" && attrs.verb === "patch"),
+			});
+			const noPatchReport = await evaluatePermissions(
+				fakeNoPatch.context,
+				"ns-a",
+				"cluster",
+				true,
+			);
+			expect(noPatchReport.disabledTools).toEqual([
+				"patch_pod",
+				"upgrade_workspace",
+				"upgrade_all_workspaces",
+			]);
+		});
+
+		test("configmaps denied -> template write tools disabled, pod tools enabled, template read works (ADR-010)", async () => {
+			const fake = createFakeK8s({
+				rbacRules: (attrs) => attrs.resource !== "configmaps",
+			});
+
+			const report = await evaluatePermissions(
+				fake.context,
+				"test-ns",
+				"cluster",
+				true,
+			);
+
+			for (const tool of CONFIGMAP_WRITE_TOOLS) {
+				expect(report.disabledTools).toContain(tool);
+			}
+			expect(report.disabledTools).toContain("create_pod_from_template");
+			expect(report.enabledTools).toContain("list_templates");
+			expect(report.enabledTools).toContain("get_template");
+			for (const tool of POD_TOOLS) {
+				expect(report.enabledTools).toContain(tool);
+			}
+			for (const tool of ALWAYS_ENABLED) {
+				expect(report.enabledTools).toContain(tool);
+			}
+		});
+
+		test("namespaces denied in cluster mode -> only list_namespaces disabled; namespaced mode skips SSAR for namespaces", async () => {
+			const fake = createFakeK8s({
+				rbacRules: (attrs) => attrs.resource !== "namespaces",
+			});
+
+			const clusterReport = await evaluatePermissions(
+				fake.context,
+				"test-ns",
+				"cluster",
+				true,
+			);
+			expect(clusterReport.disabledTools).toEqual(["list_namespaces"]);
+			for (const tool of ALWAYS_ENABLED) {
+				expect(clusterReport.enabledTools).toContain(tool);
+			}
+
+			fake.clearOperations();
+			const nsReport = await evaluatePermissions(
+				fake.context,
+				"test-ns",
+				"namespaced",
+				true,
+			);
+			expect(nsReport.disabledTools).toEqual([]);
+			expect(nsReport.enabledTools).toContain("list_namespaces");
+			const ssarResources = fake.operations
+				.filter((op) => op.op === "createSelfSubjectAccessReview")
+				.map(
+					(op) =>
+						(
+							op.args as {
+								body: { spec: { resourceAttributes: { resource?: string } } };
+							}
+						).body.spec.resourceAttributes.resource,
+				);
+			expect(ssarResources).not.toContain("namespaces");
+		});
+
+		test("all permissions denied -> only diagnostic tools remain", async () => {
+			const fake = createFakeK8s({ defaultRbacAllowed: false });
+
+			const report = await evaluatePermissions(
+				fake.context,
+				"test-ns",
+				"cluster",
+				true,
+			);
+
+			for (const tool of ALL_RBAC_TOOLS) {
+				expect(report.disabledTools).toContain(tool);
+			}
+			expect(report.enabledTools).toEqual(ALWAYS_ENABLED);
+		});
+
+		test("K8s auth API unreachable -> degrades same as all denied", async () => {
+			const fake = createFakeK8s();
+			fake.injectFault("createSelfSubjectAccessReview", {
+				network: "ECONNREFUSED",
+			});
+
+			const report = await evaluatePermissions(
+				fake.context,
+				"test-ns",
+				"cluster",
+				true,
+			);
+
+			for (const tool of ALL_RBAC_TOOLS) {
+				expect(report.disabledTools).toContain(tool);
+			}
+			expect(report.enabledTools).toEqual(ALWAYS_ENABLED);
+		});
+	});
+
+	describe("Caching, Singleflight, TTL, & Transient Error Non-Caching", () => {
+		function countSsarOps(fake: FakeK8s): number {
+			return fake.operations.filter(
+				(op) => op.op === "createSelfSubjectAccessReview",
+			).length;
 		}
 
-		// Diagnostic tools always enabled
-		for (const tool of ALWAYS_ENABLED) {
-			expect(report.enabledTools).toContain(tool);
-		}
+		test("scopes cache by (namespace, mode) and respects 5-minute TTL + clearPermissionCache", async () => {
+			let nowMs = 1_000_000;
+			Date.now = () => nowMs;
 
-		// enabledTools should contain ONLY diagnostic tools
-		expect(report.enabledTools).toHaveLength(ALWAYS_ENABLED.length);
+			const fake = createFakeK8s({ defaultRbacAllowed: true });
+
+			// First call for (ns-1, cluster)
+			await evaluatePermissions(fake.context, "ns-1", "cluster");
+			const singleBatchCount = countSsarOps(fake);
+			expect(singleBatchCount).toBeGreaterThan(0);
+
+			// Second call within TTL -> cached (0 extra SSAR ops)
+			nowMs += 60_000;
+			await evaluatePermissions(fake.context, "ns-1", "cluster");
+			expect(countSsarOps(fake)).toBe(singleBatchCount);
+
+			// Different namespace -> separate cache key
+			await evaluatePermissions(fake.context, "ns-2", "cluster");
+			expect(countSsarOps(fake)).toBe(singleBatchCount * 2);
+
+			// Different mode -> separate cache key
+			await evaluatePermissions(fake.context, "ns-1", "namespaced");
+			const afterNsModeCount = countSsarOps(fake);
+			expect(afterNsModeCount).toBeGreaterThan(singleBatchCount * 2);
+
+			// Advance past 5-minute TTL -> expires and re-evaluates
+			nowMs += PERMISSION_CACHE_TTL_MS + 1;
+			await evaluatePermissions(fake.context, "ns-1", "cluster");
+			expect(countSsarOps(fake)).toBe(afterNsModeCount + singleBatchCount);
+
+			// clearPermissionCache forces fresh evaluation
+			clearPermissionCache();
+			await evaluatePermissions(fake.context, "ns-1", "cluster");
+			expect(countSsarOps(fake)).toBe(afterNsModeCount + singleBatchCount * 2);
+		});
+
+		test("coalesces concurrent in-flight evaluations for the same (namespace, mode)", async () => {
+			let slowEvalStarted = 0;
+			const fake = createFakeK8s({
+				rbacRules: async () => {
+					slowEvalStarted += 1;
+					await new Promise((r) => setTimeout(r, 15));
+					return true;
+				},
+			});
+
+			const [r1, r2, r3] = await Promise.all([
+				evaluatePermissions(fake.context, "ns-conc", "cluster"),
+				evaluatePermissions(fake.context, "ns-conc", "cluster"),
+				evaluatePermissions(fake.context, "ns-conc", "cluster"),
+			]);
+
+			expect(r1).toEqual(r2);
+			expect(r2).toEqual(r3);
+			expect(slowEvalStarted).toBe(countSsarOps(fake));
+			// Only 1 batch of SSAR checks ran, not 3x
+			const singleExpected = new Set(
+				Object.values(REQUIRED_PERMISSIONS)
+					.flat()
+					.map((p) => `${p.verb}:${p.resource}:${p.subresource ?? ""}`),
+			).size;
+			expect(countSsarOps(fake)).toBe(singleExpected);
+		});
+
+		test("does NOT cache transient connectivity or 5xx SSAR failures", async () => {
+			const fake = createFakeK8s({ defaultRbacAllowed: true });
+
+			// Fail the first SSAR call with 503 Service Unavailable
+			fake.injectFault("createSelfSubjectAccessReview", {
+				statusCode: 503,
+				message: "Service Unavailable",
+				times: 1,
+			});
+
+			const degraded = await evaluatePermissions(
+				fake.context,
+				"ns-transient",
+				"cluster",
+			);
+			// At least one tool became disabled because that SSAR check failed
+			expect(degraded.disabledTools.length).toBeGreaterThan(0);
+
+			// Immediate retry must NOT serve the broken cached report
+			fake.clearOperations();
+			const recovered = await evaluatePermissions(
+				fake.context,
+				"ns-transient",
+				"cluster",
+			);
+			expect(countSsarOps(fake)).toBeGreaterThan(0);
+			expect(recovered.disabledTools).toEqual([]);
+		});
 	});
 });

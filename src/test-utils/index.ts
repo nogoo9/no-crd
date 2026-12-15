@@ -1,0 +1,37 @@
+export {
+	createFakeK8s,
+	type FakeK8s,
+	FakeK8sApiError,
+	type FakeK8sFault,
+	type FakeK8sFaultBase,
+	type FakeK8sOperation,
+	type FakeK8sOpName,
+	type FakeK8sSeed,
+	matchesFieldSelector,
+	matchesLabelSelector,
+	type NetworkFaultCode,
+	type PodTransitionContext,
+	type PodTransitionRule,
+	type RbacEvaluator,
+	type RbacRule,
+} from "./fake-k8s.js";
+export {
+	createFakeOidc,
+	type FakeOidc,
+	type FakeOidcOptions,
+	type IssueAuthCodeOptions,
+	type IssuedSession,
+	type IssueSessionOptions,
+	type OidcAlg,
+	type OidcEndpoint,
+	type OidcFault,
+	type PublicJwk,
+	type RecordedOidcRequest,
+	type SignJwtOptions,
+	signHs256Jwt,
+} from "./fake-oidc.js";
+export {
+	createMcpTestHarness,
+	type McpTestHarness,
+	type McpToolCallResult,
+} from "./mcp-harness.js";

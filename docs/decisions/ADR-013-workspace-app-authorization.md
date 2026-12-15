@@ -34,10 +34,11 @@ We need a secure, standardized, and highly compatible mechanism to deliver the u
 Implement three complementary, opt-in authentication delivery mechanisms, governed by a new pod template annotation `nogoo9/workspace-auth-mode`. Additionally, implement **proxy-level transparent token refresh** to silently renew expired tokens.
 
 ### 1. The Auth Mode Annotation (`nogoo9/workspace-auth-mode`)
-To prevent credential leaks, the gateway will inspect the target workspace pod's annotations. Authentication mechanisms are only active if explicitly listed in a comma-separated format in the pod annotations:
+The gateway inspects the target workspace pod's `nogoo9/workspace-auth-mode` annotation (comma-separated list of modes):
 
-*   `inject-headers`: Enables backend header injection.
-*   `token-api`: Enables path-scoped token, authorize redirect, and refresh endpoints.
+*   `inject-headers`: Explicitly enables backend header injection even when `AUTH_ENABLED=false`. When `AUTH_ENABLED=true`, identity and credential header injection is enabled **by default** for authenticated workspaces unless `no-auth` is present (with `x-workspace-jwt` additionally gated by `AUTH_INJECT_WORKSPACE_JWT`, which defaults to `true`).
+*   `token-api`: Enables path-scoped token, authorize redirect, and refresh endpoints (`/_auth/token`, `/_auth/authorize`, `/_auth/refresh`).
+*   `no-auth`: Marks the workspace as public/unauthenticated. Gateway auth/ownership checks are bypassed AND identity/credential header injection (`x-user-sub`, `x-forwarded-user`, `x-user-roles`, `x-forwarded-email`, `x-workspace-jwt`, `authorization`) is strictly disabled—failed or caller-supplied tokens are never forwarded.
 
 ```yaml
 metadata:
@@ -50,14 +51,18 @@ metadata:
 ### 2. Delivery Mechanisms
 
 #### A. Header Injection (Backend/Proxy)
-When `inject-headers` is active, the HTTP and WebSocket proxies will inject the following headers into the forwarded request to the workspace container:
+When header injection is active (`AUTH_ENABLED=true` by default or `inject-headers` mode, and `no-auth` is **not** set), the HTTP and WebSocket proxies scrub spoofed client headers and inject the verified caller context into the forwarded request to the workspace container:
 
 | Header | Description | Source |
 |--------|-------------|--------|
-| `X-User-Sub` | The user's subject/identity ID | `jwtPayload.sub` |
-| `X-User-Roles` | Comma-separated list of user roles | `jwtPayload.roles` |
-| `X-Workspace-Jwt` | The raw JWT token value | Request bearer/cookie token |
-| `Authorization` | Standard Bearer token header | `Bearer <JWT>` |
+| `x-user-sub` | The user's subject/identity ID | Extracted via `AUTH_SUB_JSONPATH` |
+| `x-forwarded-user` | The user's subject/identity ID | Extracted via `AUTH_SUB_JSONPATH` |
+| `x-user-roles` | Comma-separated list of user roles | Extracted via `AUTH_ROLES_JSONPATH` |
+| `x-forwarded-email` | The user's email claim (if present) | `jwtPayload.email` |
+| `x-workspace-jwt` | The raw JWT token value (gated by `AUTH_INJECT_WORKSPACE_JWT`, default `true`) | Request bearer/cookie token (omitted on session-only requests) |
+| `authorization` | Standard Bearer token header | `Bearer <JWT>` (omitted on session-only requests; all incoming `Authorization` case variants scrubbed) |
+
+On `no-auth` workspaces, none of these identity or credential headers are ever injected or forwarded.
 
 *This enables server-side applications in the pod to instantly know the user context and use the JWT for outbound API calls.*
 
@@ -83,7 +88,7 @@ The core mechanism for handling short-lived access tokens. The gateway acts as a
 #### A. Encrypted Refresh Cookie (`nocr_refresh`)
 On initial OIDC login, the dashboard UI sends the refresh token to the gateway via `POST /auth/set-refresh`. The gateway:
 1. Encrypts the refresh token using **AES-256-GCM** with a key derived via **HMAC-SHA256** from the session secret (same key cascade as ADR-002) with domain separation label `"nocr_refresh_encryption"` to avoid key reuse with the HMAC-signed `nocr_sess`.
-2. Stores it as an HttpOnly cookie: `nocr_refresh=<encrypted>; Path=/; SameSite=Lax; HttpOnly; Max-Age=604800`.
+2. Stores it as an HttpOnly cookie scoped to `${basePrefix}/` (`/` when `BASE_URL` is unset): `nocr_refresh=<encrypted>; Path=${basePrefix}/; SameSite=Lax; HttpOnly; Max-Age=<clamped_ttl>`.
 
 The refresh token **never touches `localStorage`** or any JavaScript-accessible storage.
 
@@ -147,7 +152,7 @@ The system degrades gracefully across multiple failure modes:
 
 ## Consequences
 
-- Workspaces must opt-in to authentication by declaring the `nogoo9/workspace-auth-mode` annotation.
+- When `AUTH_ENABLED=true`, identity and credential header injection is enabled by default for authenticated workspaces unless `nogoo9/workspace-auth-mode: "no-auth"` is declared; `token-api` (and header injection when `AUTH_ENABLED=false`) are opt-in via `nogoo9/workspace-auth-mode`.
 - Backends in pods receive identity contexts automatically via request headers with zero required library setup.
 - Frontends running in standalone tabs can retrieve the token via simple fetch or OAuth-compatible redirects.
 - Redirect flows are secured against open redirects by validating hosts at the gateway boundary.
@@ -161,4 +166,5 @@ The system degrades gracefully across multiple failure modes:
 
 | Date | Change |
 |------|--------|
+| 2026-12-15 | Documented `AUTH_ENABLED=true` default header injection, `AUTH_INJECT_WORKSPACE_JWT` gating, `no-auth` credential/identity header exemption, `${basePrefix}/` path scoping for `nocr_sess`/`nocr_refresh`, and definitive vs transient refresh error handling. |
 | 2026-06-13 | Corrected §3A: refresh token encryption key derivation uses **HMAC-SHA256** (not HKDF-SHA256). Updated domain separation label from `"nocr_refresh"` to `"nocr_refresh_encryption"` to match the implementation in `src/k8s/session.ts`. |

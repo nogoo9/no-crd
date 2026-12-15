@@ -6,10 +6,12 @@ import { config } from "~/config/index.js";
 import {
 	errorResult,
 	evaluatePermissions,
+	extractUserIdentity,
+	isAdminUser,
 	type K8sContext,
-	requestContextStore,
 	verifyAccessOrThrow,
 } from "~/k8s/index.js";
+import { resolveActiveJwt } from "~/mcp/shared.js";
 import { APP_VERSION } from "~/version.js";
 
 const logger = getLogger(["nogoo9", "mcp-namespace"]);
@@ -91,8 +93,7 @@ export function registerNamespaceTools(
 		},
 		async ({ jwtPayload }) => {
 			const authEnabled = config.auth.enabled;
-			const store = requestContextStore.getStore();
-			const activeJwtPayload = jwtPayload || store?.jwtPayload;
+			const activeJwtPayload = resolveActiveJwt(jwtPayload);
 			if (authEnabled) {
 				if (!activeJwtPayload) {
 					const err = new Error("Unauthorized: jwtPayload required");
@@ -147,8 +148,7 @@ export function registerNamespaceTools(
 		}> => {
 			try {
 				const authEnabled = config.auth.enabled;
-				const store = requestContextStore.getStore();
-				const activeJwtPayload = jwtPayload || store?.jwtPayload;
+				const activeJwtPayload = resolveActiveJwt(jwtPayload);
 				if (authEnabled) {
 					if (!activeJwtPayload) {
 						throw new Error("Unauthorized: jwtPayload required");
@@ -227,16 +227,35 @@ export function registerNamespaceTools(
 		},
 		async ({ jwtPayload }) => {
 			const authEnabled = config.auth.enabled;
-			const store = requestContextStore.getStore();
-			const activeJwtPayload = jwtPayload || store?.jwtPayload;
+			const activeJwtPayload = resolveActiveJwt(jwtPayload);
 
 			let isAdmin = false;
-			if (authEnabled && activeJwtPayload) {
+			if (authEnabled) {
+				if (!activeJwtPayload) {
+					return errorResult(
+						k8sContext.kc,
+						new Error("Unauthorized: jwtPayload required"),
+						{
+							enabledTools: [],
+							managedOnly: config.k8s.managedOnly,
+							authEnabled,
+							isAdmin: false,
+							version: APP_VERSION,
+						},
+					);
+				}
 				try {
-					verifyAccessOrThrow(activeJwtPayload, "admin");
-					isAdmin = true;
-				} catch {
-					isAdmin = false;
+					verifyAccessOrThrow(activeJwtPayload, "read");
+					extractUserIdentity(activeJwtPayload, config.auth.subJsonPath);
+					isAdmin = isAdminUser(activeJwtPayload);
+				} catch (err) {
+					return errorResult(k8sContext.kc, err, {
+						enabledTools: [],
+						managedOnly: config.k8s.managedOnly,
+						authEnabled,
+						isAdmin: false,
+						version: APP_VERSION,
+					});
 				}
 			}
 

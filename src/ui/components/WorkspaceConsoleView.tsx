@@ -2,7 +2,13 @@ import React, { useEffect, useState } from "react";
 import { app } from "~/ui/app.js";
 import { I } from "~/ui/icons.js";
 import type { Workspace } from "~/ui/types.js";
-import { decodeJwt, jsonToYaml } from "~/ui/utils.js";
+import {
+	appendQueryParam,
+	buildWorkspaceRouteUrl,
+	getWorkspaceIframeSandbox,
+	isNoAuthWorkspace,
+	jsonToYaml,
+} from "~/ui/utils.js";
 
 export interface WorkspaceConsoleViewProps {
 	workspaceId: string;
@@ -10,6 +16,7 @@ export interface WorkspaceConsoleViewProps {
 	activeToken: string;
 	currentUser: string;
 	basePath: string;
+	authEnabled?: boolean;
 	onBack: () => void;
 	refreshAll: () => void;
 }
@@ -20,8 +27,8 @@ export function WorkspaceConsoleView({
 	activeToken,
 	currentUser,
 	basePath,
+	authEnabled = true,
 	onBack,
-	refreshAll,
 }: WorkspaceConsoleViewProps) {
 	const [ws, setWs] = useState<Workspace | null>(null);
 	const [activeLogs, setActiveLogs] = useState("");
@@ -30,10 +37,6 @@ export function WorkspaceConsoleView({
 		"terminal" | "preview" | "logs" | "yaml" | "apis"
 	>("terminal");
 
-	const tokenQuery = activeToken
-		? `?token=${encodeURIComponent(activeToken)}`
-		: "";
-
 	const loadDetails = async () => {
 		try {
 			const res = await app.callServerTool({
@@ -41,7 +44,6 @@ export function WorkspaceConsoleView({
 				arguments: {
 					id: workspaceId,
 					namespace,
-					jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 				},
 			});
 			if (res && !res.isError && res.structuredContent) {
@@ -58,7 +60,6 @@ export function WorkspaceConsoleView({
 				arguments: {
 					id: ws.id,
 					namespace,
-					jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 				},
 			});
 			if (evRes && !evRes.isError && evRes.structuredContent) {
@@ -67,7 +68,7 @@ export function WorkspaceConsoleView({
 					events
 						.map(
 							(ev: any) =>
-								`[${ev.lastTimestamp || ev.firstTimestamp}] ${ev.type} - ${ev.reason}: ${ev.message}`,
+								`[${ev.timestamp || ev.lastTimestamp || ev.firstTimestamp || "unknown"}] ${ev.type} - ${ev.reason}: ${ev.message}`,
 						)
 						.join("\n"),
 				);
@@ -79,7 +80,6 @@ export function WorkspaceConsoleView({
 					arguments: {
 						name: ws.podName,
 						namespace,
-						jwtPayload: activeToken ? decodeJwt(activeToken) : undefined,
 					},
 				});
 				if (logRes && !logRes.isError && logRes.structuredContent) {
@@ -105,12 +105,13 @@ export function WorkspaceConsoleView({
 
 	useEffect(() => {
 		if (ws) {
-			const isOwner = !ws.userSub || ws.userSub === currentUser;
+			const isOwner =
+				!ws.userSub || !authEnabled || ws.userSub === currentUser;
 			if (!isOwner && (activeTab === "terminal" || activeTab === "preview")) {
 				setActiveTab("logs");
 			}
 		}
-	}, [ws, currentUser, activeTab]);
+	}, [ws, currentUser, authEnabled, activeTab]);
 
 	if (!ws) {
 		return (
@@ -120,16 +121,22 @@ export function WorkspaceConsoleView({
 		);
 	}
 
-	const pathPart = ws.workspacePath || ws.previewPath || "/";
-	const cleanPath = pathPart.startsWith("/") ? pathPart : `/${pathPart}`;
+	const previewSubpath = ws.previewPath || ws.workspacePath || "/";
+	const workspaceTabUrl = buildWorkspaceRouteUrl(basePath, ws.id, previewSubpath);
+	const terminalTabUrl = buildWorkspaceRouteUrl(basePath, ws.id, "/terminal/");
 
-	const workspaceUrl = `${basePath}/route/${ws.id}${cleanPath}${tokenQuery}`;
-	const terminalUrl = `${basePath}/route/${ws.id}/terminal/${tokenQuery}`;
+	const isNoAuth = isNoAuthWorkspace(ws);
+	const workspaceUrl =
+		!isNoAuth && activeToken
+			? appendQueryParam(workspaceTabUrl, "token", activeToken)
+			: workspaceTabUrl;
+	const terminalUrl =
+		!isNoAuth && activeToken
+			? appendQueryParam(terminalTabUrl, "token", activeToken)
+			: terminalTabUrl;
+	const iframeSandbox = getWorkspaceIframeSandbox(ws);
 
-	const workspaceTabUrl = `${basePath}/route/${ws.id}${cleanPath}`;
-	const terminalTabUrl = `${basePath}/route/${ws.id}/terminal/`;
-
-	const isOwner = !ws.userSub || ws.userSub === currentUser;
+	const isOwner = !ws.userSub || !authEnabled || ws.userSub === currentUser;
 
 	return (
 		<div className="mt-6 flex flex-col gap-6 animate-fadeUp select-text">
@@ -284,7 +291,7 @@ export function WorkspaceConsoleView({
 							<iframe
 								src={terminalUrl}
 								className="w-full h-full border-none absolute inset-0 bg-[#1e1e1e]"
-								sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+								sandbox={iframeSandbox}
 								title="Interactive container terminal shell"
 							/>
 						)}
@@ -293,7 +300,7 @@ export function WorkspaceConsoleView({
 							<iframe
 								src={workspaceUrl}
 								className="w-full h-full border-none absolute inset-0 bg-white"
-								sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+								sandbox={iframeSandbox}
 								title="Workspace active environment preview"
 							/>
 						)}
@@ -350,13 +357,18 @@ export function WorkspaceConsoleView({
 											</thead>
 											<tbody className="divide-y divide-[var(--line)] text-[var(--ink-2)] font-medium">
 												{ws.apis.map((api) => {
+													const methods = api.method
+														? api.method
+																.split(",")
+																.map((m) => m.trim().toUpperCase())
+														: ["GET"];
 													const isGet =
-														!api.method ||
-														api.method
-															.split(",")
-															.map((m) => m.trim().toUpperCase())
-															.includes("GET");
-													const apiLink = `${basePath}/route/${ws.id}${api.path}${tokenQuery}`;
+														methods.includes("GET") || methods.includes("*");
+													const apiLink = buildWorkspaceRouteUrl(
+														basePath,
+														ws.id,
+														api.path,
+													);
 
 													const methodText = api.method
 														? api.method.toUpperCase()

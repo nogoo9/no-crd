@@ -71,7 +71,7 @@ tasks:
       - "tsconfig.json"
 
   test:
-    command: "bun test src/**/*.test.ts src/*.test.ts"
+    command: "bun test src/ scripts/update-docs.test.ts"
     options:
       cache: false
 

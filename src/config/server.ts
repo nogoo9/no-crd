@@ -1,5 +1,62 @@
+import { getLogger } from "@logtape/logtape";
 import { getEnv, parseConfig } from "./helpers.js";
 import type { SchemaItem } from "./types.js";
+
+const logger = getLogger(["nogoo9", "config", "server"]);
+
+function parseBoundedIntEnv(
+	envKeys: string | string[],
+	defaultVal: number,
+	min: number,
+	max: number | undefined,
+	label: string,
+): number {
+	const val = getEnv(envKeys);
+	if (val === undefined) return defaultVal;
+	const parsed = Number(val);
+	if (
+		!Number.isFinite(parsed) ||
+		!Number.isInteger(parsed) ||
+		parsed < min ||
+		(max !== undefined && parsed > max)
+	) {
+		logger.warn(
+			"Invalid {label} value: {val}. Falling back to default {defaultVal}.",
+			{ label, val, defaultVal },
+		);
+		return defaultVal;
+	}
+	return parsed;
+}
+
+export type TrustProxyConfig = boolean | number | string | string[];
+
+/**
+ * Parses `TRUST_PROXY` configuration strings into a Fastify `trustProxy` value.
+ */
+export function parseTrustProxy(raw?: string): TrustProxyConfig {
+	if (raw === undefined) {
+		return false;
+	}
+	const trimmed = raw.trim();
+	if (trimmed === "" || trimmed.toLowerCase() === "false") {
+		return false;
+	}
+	if (trimmed.toLowerCase() === "true") {
+		return true;
+	}
+	if (/^\d+$/.test(trimmed)) {
+		return Number(trimmed);
+	}
+	if (trimmed.includes(",")) {
+		const parts = trimmed
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean);
+		return parts.length > 0 ? parts : false;
+	}
+	return trimmed;
+}
 
 export const serverSchema = {
 	transport: {
@@ -21,10 +78,39 @@ export const serverSchema = {
 		allowed: "Number",
 		description: "HTTP server port for SSE transport.",
 		get value(): number {
-			const val = getEnv(this.env);
-			return val ? Number(val) : this.defaultVal;
+			return parseBoundedIntEnv(this.env, this.defaultVal, 1, 65535, "PORT");
 		},
 	} satisfies SchemaItem<number>,
+
+	internalPort: {
+		cli: "--internal-port",
+		env: "INTERNAL_PORT",
+		defaultVal: 3001,
+		allowed: "Number",
+		description:
+			"Pod-internal HTTP port for peer session-key exchange (never exposed on Service/Ingress).",
+		get value(): number {
+			return parseBoundedIntEnv(
+				this.env,
+				this.defaultVal,
+				1,
+				65535,
+				"INTERNAL_PORT",
+			);
+		},
+	} satisfies SchemaItem<number>,
+
+	trustProxy: {
+		cli: "--trust-proxy",
+		env: "TRUST_PROXY",
+		defaultVal: "false" as TrustProxyConfig,
+		allowed: "String",
+		description:
+			"Fastify trustProxy setting (false, true, hop count, loopback, or comma-separated CIDRs).",
+		get value(): TrustProxyConfig {
+			return parseTrustProxy(getEnv(this.env) ?? "false");
+		},
+	} satisfies SchemaItem<TrustProxyConfig>,
 
 	host: {
 		cli: "-H, --host",
@@ -89,8 +175,13 @@ export const serverSchema = {
 		allowed: "Number",
 		description: "Maximum requests allowed per window for rate limited routes.",
 		get value(): number {
-			const val = getEnv(this.env);
-			return val ? Number(val) : this.defaultVal;
+			return parseBoundedIntEnv(
+				this.env,
+				this.defaultVal,
+				1,
+				undefined,
+				"RATE_LIMIT_MAX",
+			);
 		},
 	} satisfies SchemaItem<number>,
 
@@ -101,8 +192,13 @@ export const serverSchema = {
 		allowed: "Number",
 		description: "Time window in milliseconds for rate limited routes.",
 		get value(): number {
-			const val = getEnv(this.env);
-			return val ? Number(val) : this.defaultVal;
+			return parseBoundedIntEnv(
+				this.env,
+				this.defaultVal,
+				1,
+				undefined,
+				"RATE_LIMIT_WINDOW",
+			);
 		},
 	} satisfies SchemaItem<number>,
 
@@ -114,8 +210,13 @@ export const serverSchema = {
 		description:
 			"Timeout in milliseconds for the routing proxy upstream requests.",
 		get value(): number {
-			const val = getEnv(this.env);
-			return val ? Number(val) : this.defaultVal;
+			return parseBoundedIntEnv(
+				this.env,
+				this.defaultVal,
+				1,
+				undefined,
+				"PROXY_TIMEOUT",
+			);
 		},
 	} satisfies SchemaItem<number>,
 
@@ -128,7 +229,8 @@ export const serverSchema = {
 			"Enable TCP keep-alive for the routing proxy upstream requests.",
 		get value(): boolean {
 			const val = getEnv(this.env);
-			return val !== undefined ? val === "true" : this.defaultVal;
+			if (val === undefined) return this.defaultVal;
+			return val === "true";
 		},
 	} satisfies SchemaItem<boolean>,
 };

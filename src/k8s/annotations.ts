@@ -11,9 +11,11 @@ function validateRequiredContext(
 	const requiredRaw = annotations[ANNOTATION_KEYS.REQUIRED_CONTEXT];
 	if (!requiredRaw) return;
 
-	const requiredKeys = requiredRaw.split(",").map((k) => k.trim());
-	const providedKeys = Object.keys(context);
-	const missing = requiredKeys.filter((k) => !providedKeys.includes(k));
+	const requiredKeys = requiredRaw
+		.split(",")
+		.map((k) => k.trim())
+		.filter(Boolean);
+	const missing = requiredKeys.filter((k) => !Object.hasOwn(context, k));
 	if (missing.length > 0) {
 		throw new Error(
 			`Missing required context variables: ${missing.join(", ")}`,
@@ -36,14 +38,17 @@ function injectInitContainer(
 
 	if (initImage && initCmd && parsedSpec.containers.length > 0) {
 		parsedSpec.initContainers = parsedSpec.initContainers || [];
+		if (parsedSpec.initContainers.some((c) => c.name === "spawner-init")) {
+			return;
+		}
+		const mainMounts = parsedSpec.containers[0].volumeMounts;
 		parsedSpec.initContainers.push({
 			name: "spawner-init",
 			image: initImage,
 			command: ["/bin/sh", "-c", initCmd],
-			volumeMounts: shareVolumes
-				? parsedSpec.containers[0].volumeMounts
-				: undefined,
-			env: envVars,
+			volumeMounts:
+				shareVolumes && mainMounts ? structuredClone(mainMounts) : undefined,
+			env: structuredClone(envVars),
 		});
 	}
 }
@@ -59,20 +64,36 @@ function injectPreStopHook(
 	const preStopCmd = annotations[ANNOTATION_KEYS.PRE_STOP_COMMAND];
 	if (!preStopCmd || parsedSpec.containers.length === 0) return;
 
+	const rawGrace = annotations[ANNOTATION_KEYS.DEFAULT_GRACE_PERIOD];
+	let gracePeriod = 60;
+	if (rawGrace !== undefined && rawGrace !== "") {
+		const trimmedGrace = rawGrace.trim();
+		const parsed = Number.parseInt(trimmedGrace, 10);
+		if (!/^\d+$/.test(trimmedGrace) || !Number.isFinite(parsed) || parsed < 0) {
+			throw new Error(
+				`Invalid ${ANNOTATION_KEYS.DEFAULT_GRACE_PERIOD} value "${rawGrace}": must be a non-negative integer`,
+			);
+		}
+		gracePeriod = parsed;
+	}
+
 	const sidecarImage = annotations[ANNOTATION_KEYS.PRE_STOP_SIDECAR_IMAGE];
 	if (sidecarImage) {
-		parsedSpec.containers.push({
-			name: "spawner-sidecar",
-			image: sidecarImage,
-			command: ["/bin/sh", "-c", "sleep infinity"],
-			volumeMounts: parsedSpec.containers[0].volumeMounts,
-			env: envVars,
-			lifecycle: {
-				preStop: {
-					exec: { command: ["/bin/sh", "-c", preStopCmd] },
+		if (!parsedSpec.containers.some((c) => c.name === "spawner-sidecar")) {
+			const mainMounts = parsedSpec.containers[0].volumeMounts;
+			parsedSpec.containers.push({
+				name: "spawner-sidecar",
+				image: sidecarImage,
+				command: ["/bin/sh", "-c", "sleep infinity"],
+				volumeMounts: mainMounts ? structuredClone(mainMounts) : undefined,
+				env: structuredClone(envVars),
+				lifecycle: {
+					preStop: {
+						exec: { command: ["/bin/sh", "-c", preStopCmd] },
+					},
 				},
-			},
-		});
+			});
+		}
 	} else {
 		const mainContainer = parsedSpec.containers[0];
 		mainContainer.lifecycle = mainContainer.lifecycle || {};
@@ -80,10 +101,11 @@ function injectPreStopHook(
 			exec: { command: ["/bin/sh", "-c", preStopCmd] },
 		};
 	}
-	parsedSpec.terminationGracePeriodSeconds = Number.parseInt(
-		annotations[ANNOTATION_KEYS.DEFAULT_GRACE_PERIOD] || "60",
-		10,
-	);
+
+	parsedSpec.terminationGracePeriodSeconds =
+		parsedSpec.terminationGracePeriodSeconds !== undefined
+			? Math.max(parsedSpec.terminationGracePeriodSeconds, gracePeriod)
+			: gracePeriod;
 }
 
 /**
@@ -94,18 +116,7 @@ export function applySpawnerAnnotations(
 	annotations: Record<string, string>,
 	context: Record<string, string> = {},
 ): PodCreateArgs {
-	const parsedSpec: PodCreateArgs = {
-		...spec,
-		containers: spec.containers.map((c) => ({
-			...c,
-			env: c.env ? [...c.env] : undefined,
-			volumeMounts: c.volumeMounts ? [...c.volumeMounts] : undefined,
-		})),
-		initContainers: spec.initContainers
-			? spec.initContainers.map((c) => ({ ...c }))
-			: undefined,
-		volumes: spec.volumes ? [...spec.volumes] : undefined,
-	};
+	const parsedSpec: PodCreateArgs = structuredClone(spec);
 
 	validateRequiredContext(annotations, context);
 
@@ -119,7 +130,13 @@ export function applySpawnerAnnotations(
 
 	if (parsedSpec.containers.length > 0 && envVars.length > 0) {
 		const mainContainer = parsedSpec.containers[0];
-		mainContainer.env = [...(mainContainer.env || []), ...envVars];
+		const envMap = new Map(
+			(mainContainer.env ?? []).map((entry) => [entry.name, entry]),
+		);
+		for (const ev of envVars) {
+			envMap.set(ev.name, { ...ev });
+		}
+		mainContainer.env = Array.from(envMap.values());
 	}
 
 	return parsedSpec;

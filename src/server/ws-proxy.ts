@@ -1,35 +1,172 @@
 import net from "node:net";
 import { getLogger } from "@logtape/logtape";
-import { ANNOTATION_KEYS, config } from "~/config/index.js";
 import {
-	DEFAULT_NAMESPACE,
-	extractTokenFromCookie,
+	computeRefreshCookieTtl,
+	computeTokenCookieTtl,
 	extractUserIdentity,
-	hasRequiredRole,
-	hasRequiredScope,
+	formatClearCookie,
+	formatCookie,
+	InvalidUserIdentityError,
+	resolveCookieSecure,
+} from "~/auth/index.js";
+import { config } from "~/config/index.js";
+import {
+	createSessionCookie,
+	DEFAULT_NAMESPACE,
+	decryptRefreshToken,
+	encryptRefreshToken,
+	extractTokenFromCookie,
+	getSessionKey,
 	MODE,
-	parseWorkspaceApis,
+	reconstructSessionPayload,
 	resolveNamespace,
+	verifySessionCookie,
 	verifyToken,
 } from "~/k8s/index.js";
-import { getBasePrefix } from "./helpers.js";
+import { OidcRefreshError, performTokenRefresh } from "./auth.js";
+import { getBasePrefix, getRequestHostAndProto } from "./helpers.js";
+import {
+	authorizeAndResolveWorkspaceProxy,
+	buildSanitizedUpstreamHeaders,
+	type ProxyRefreshAttemptResult,
+} from "./proxy-common.js";
 
 const logger = getLogger(["nogoo9", "ws-proxy"]);
+
+const REDACTED_LOG_HEADERS = new Set([
+	"authorization",
+	"x-workspace-jwt",
+	"cookie",
+]);
+
+function hasControlChars(val: string): boolean {
+	return /[\r\n\0]/.test(val);
+}
+
+function rejectUpgrade(
+	socket: any,
+	status: number,
+	reasonPhrase: string,
+	extraHeaders: string[] = [],
+): void {
+	try {
+		const extra = extraHeaders.map((h) => `${h}\r\n`).join("");
+		socket.write(
+			`HTTP/1.1 ${status} ${reasonPhrase}\r\nConnection: close\r\n${extra}\r\n`,
+		);
+		socket.destroy();
+	} catch (_) {}
+}
+
+function buildUpgradeRefreshCookies(input: {
+	refreshed: ProxyRefreshAttemptResult;
+	sessKey: string;
+	basePrefix: string;
+	workspaceId: string;
+	secureCookie: boolean;
+	includeTokenCookie: boolean;
+}): string[] {
+	const {
+		refreshed,
+		sessKey,
+		basePrefix,
+		workspaceId,
+		secureCookie,
+		includeTokenCookie,
+	} = input;
+	const sessionCookiePath = `${basePrefix}/`;
+	const cookies: string[] = [];
+
+	const sessCookie = createSessionCookie(
+		refreshed.jwtPayload,
+		sessKey,
+		config.auth.sessionTtlSeconds,
+		config.auth.subJsonPath,
+		config.auth.rolesJsonPath,
+		config.auth.scopeJsonPath,
+	);
+	cookies.push(
+		formatCookie(
+			"nocr_sess",
+			sessCookie,
+			{
+				path: sessionCookiePath,
+				httpOnly: true,
+				sameSite: "Lax",
+				maxAge: config.auth.sessionTtlSeconds,
+			},
+			secureCookie,
+		),
+	);
+
+	const encryptedRefresh = encryptRefreshToken(
+		refreshed.rotatedRefreshToken,
+		sessKey,
+	);
+	const refreshTtl = computeRefreshCookieTtl(refreshed.refreshExpiresIn);
+	cookies.push(
+		formatCookie(
+			"nocr_refresh",
+			encryptedRefresh,
+			{
+				path: sessionCookiePath,
+				httpOnly: true,
+				sameSite: "Lax",
+				maxAge: refreshTtl,
+			},
+			secureCookie,
+		),
+	);
+
+	if (includeTokenCookie && refreshed.token) {
+		const tokenPath = `${basePrefix}/route/${workspaceId}/`;
+		const tokenTtl = computeTokenCookieTtl(refreshed.jwtPayload);
+		if (tokenTtl > 0) {
+			cookies.push(
+				formatCookie(
+					"nocr_token",
+					refreshed.token,
+					{
+						path: tokenPath,
+						httpOnly: true,
+						sameSite: "Lax",
+						maxAge: tokenTtl,
+					},
+					secureCookie,
+				),
+			);
+		} else {
+			cookies.push(formatClearCookie("nocr_token", tokenPath, secureCookie));
+		}
+	}
+
+	return cookies;
+}
+
+/**
+ * Redacts sensitive auth/cookie headers from serialized raw HTTP upgrade requests
+ * before writing INFO logs.
+ */
+export function redactUpgradeRequestForLog(rawRequest: string): string {
+	return rawRequest
+		.split("\r\n")
+		.map((line) => {
+			const colonIdx = line.indexOf(":");
+			if (colonIdx === -1) return line;
+			const name = line.slice(0, colonIdx).trim().toLowerCase();
+			if (REDACTED_LOG_HEADERS.has(name)) {
+				return `${line.slice(0, colonIdx)}: [REDACTED]`;
+			}
+			return line;
+		})
+		.join("\r\n");
+}
 
 /**
  * WebSocket Reverse Proxy Handler
  *
  * Intercepts HTTP Upgrade requests targeting workspace routes (/route/:workspaceId/*)
  * and proxies TCP socket streams directly to target pod IPs.
- *
- * NOTE ON RUNTIME COMPATIBILITY:
- * In Node.js (node), socket data piping and 101 Switching Protocols upgrade handshakes
- * function with 100% fidelity.
- * In Bun (bun), Bun's native C++ HTTP engine (uWebSockets) drops upgraded TCP sockets
- * when manual 101 HTTP response bytes are written to server sockets.
- * For production workloads requiring terminal or GUI WebSocket proxying, run the server
- * under Node.js (e.g. `moon run mcp:deploy` or `node dist/index.js`).
- * See docs/developer/cross-runtime-design.md and oven-sh/bun#28871 for details.
  */
 export function registerUpgradeHandler(
 	app: any,
@@ -52,508 +189,593 @@ export function registerUpgradeHandler(
 		socket.removeAllListeners("timeout");
 
 		let upstreamSocket: net.Socket | null = null;
+		let upstreamConnected = false;
+		let handshakeComplete = false;
 		const clientBuffer: any[] = [];
 		if (head && head.length > 0) {
 			clientBuffer.push(head);
 		}
 		const onClientData = (chunk: any) => {
 			if (
+				upstreamConnected &&
 				upstreamSocket &&
 				!upstreamSocket.destroyed &&
 				upstreamSocket.writable
 			) {
-				upstreamSocket.write(chunk);
+				const ok = upstreamSocket.write(chunk);
+				if (ok === false && typeof socket.pause === "function") {
+					socket.pause();
+					upstreamSocket.once("drain", () => {
+						if (!socket.destroyed && typeof socket.resume === "function") {
+							socket.resume();
+						}
+					});
+				}
 			} else {
 				clientBuffer.push(chunk);
 			}
 		};
 		socket.on("data", onClientData);
 
-		(async () => {
-			const url = req.url || "";
-			const qIndex = url.indexOf("?");
-			const pathname = qIndex !== -1 ? url.substring(0, qIndex) : url;
-			const query = qIndex !== -1 ? url.substring(qIndex) : "";
-
-			// Only handle websocket upgrades on workspace routes
-			let requestPath = pathname;
-			if (basePrefix && requestPath.startsWith(basePrefix)) {
-				requestPath = requestPath.substring(basePrefix.length);
-			}
-
-			// Workspace routes are of the form: /route/:workspaceId/...
-			const match = requestPath.match(/^\/route\/([a-zA-Z0-9_-]+)(.*)$/);
-			if (!match) {
-				return;
-			}
-
-			const workspaceId = match[1];
-			const subpath = match[2] || "/";
-
-			logger.info(
-				"Handling WebSocket upgrade request for workspace {workspaceId} path {subpath}",
-				{ workspaceId, subpath },
-			);
-
-			// 1. Resolve target pod & port first
-			const ns = resolveNamespace(undefined, MODE, DEFAULT_NAMESPACE);
-			const k8sCtx = deps.getK8sContext();
-			let podIP: string;
-			let port: string;
-			let upstreamPath = subpath;
-			let pod: any = null;
-
+		const runUpgrade = async () => {
 			try {
-				const res = await k8sCtx.coreApi.listNamespacedPod({
-					namespace: ns,
-					labelSelector: `${ANNOTATION_KEYS.TYPE}=workspace,${ANNOTATION_KEYS.WORKSPACE_ID}=${workspaceId}`,
-				});
-
-				if (res.items.length === 0) {
-					logger.warn(
-						"WebSocket upgrade failed: Workspace {workspaceId} not found",
-						{ workspaceId },
-					);
-					socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-					socket.destroy();
-					return;
+				const url = req.url || "";
+				if (hasControlChars(url)) {
+					logger.warn("WebSocket upgrade rejected: control chars in URL");
+					return rejectUpgrade(socket, 400, "Bad Request");
 				}
 
-				// Sort pods by creationTimestamp descending (newest first)
-				const sortedPods = res.items.sort((a: any, b: any) => {
-					const timeA = new Date(a.metadata?.creationTimestamp || 0).getTime();
-					const timeB = new Date(b.metadata?.creationTimestamp || 0).getTime();
-					return timeB - timeA;
-				});
-
-				// Select the active routing pod: first running/ready pod, or default to newest
-				pod =
-					sortedPods.find(
-						(p: any) => p.status?.phase === "Running" && p.status?.podIP,
-					) || sortedPods[0];
-			} catch (err) {
-				logger.error("Failed to list pods during WebSocket upgrade: {error}", {
-					error: err,
-				});
-				socket.write(
-					"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n",
-				);
-				socket.destroy();
-				return;
-			}
-
-			// Inspect workspace auth mode annotations
-			const annotations = pod.metadata?.annotations || {};
-			const authMode = annotations[ANNOTATION_KEYS.WORKSPACE_AUTH_MODE] || "";
-			const modes = authMode
-				.split(",")
-				.map((m: string) => m.trim().toLowerCase());
-			const isNoAuth = modes.includes("no-auth");
-
-			// Match subpath to APIs early
-			const apis = parseWorkspaceApis(annotations);
-			let matchedApi: any = null;
-			const targetPortAnnotation = annotations[ANNOTATION_KEYS.WORKSPACE_PORT];
-			port = targetPortAnnotation || config.k8s.defaultWorkspacePort || "3000";
-			let rewrittenPath = subpath;
-
-			const workspacePort = String(
-				targetPortAnnotation || config.k8s.defaultWorkspacePort || "3000",
-			);
-
-			const sortedApis = [...apis].sort(
-				(a, b) => b.path.length - a.path.length,
-			);
-			for (const api of sortedApis) {
-				const apiPathNoTrailingSlash = api.path.replace(/\/$/, "");
-				if (apiPathNoTrailingSlash !== "") {
-					const pathMatches =
-						subpath === apiPathNoTrailingSlash ||
-						subpath.startsWith(`${apiPathNoTrailingSlash}/`);
-					if (pathMatches) {
-						matchedApi = api;
-						port = api.port;
-						if (String(port) !== workspacePort) {
-							rewrittenPath =
-								subpath.substring(apiPathNoTrailingSlash.length) || "/";
+				for (const [k, v] of Object.entries(req.headers || {})) {
+					if (hasControlChars(k)) {
+						return rejectUpgrade(socket, 400, "Bad Request");
+					}
+					const vals = Array.isArray(v) ? v : v !== undefined ? [v] : [];
+					for (const item of vals) {
+						if (hasControlChars(String(item))) {
+							return rejectUpgrade(socket, 400, "Bad Request");
 						}
-						break;
-					}
-				}
-			}
-
-			// 2. Authentication Check (only if NOT no-auth)
-			let userSub = "anonymous";
-			let jwtPayload: any = null;
-			let token: string | null = null;
-			if (config.auth.enabled && !isNoAuth) {
-				const authHeader = req.headers.authorization;
-				if (authHeader?.toLowerCase().startsWith("bearer ")) {
-					token = authHeader.substring(7);
-				} else {
-					try {
-						const urlObj = new URL(url, "http://localhost");
-						token = urlObj.searchParams.get("token");
-					} catch (_) {}
-					if (!token) {
-						token =
-							extractTokenFromCookie(req.headers.cookie, "nocr_token") || null;
 					}
 				}
 
-				if (!token) {
-					logger.warn("WebSocket upgrade failed: Missing token");
-					socket.write(
-						"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n",
-					);
-					socket.destroy();
-					return;
+				const qIndex = url.indexOf("?");
+				const pathname = qIndex !== -1 ? url.substring(0, qIndex) : url;
+				const query = qIndex !== -1 ? url.substring(qIndex) : "";
+
+				let requestPath = pathname;
+				if (basePrefix) {
+					if (!requestPath.startsWith(`${basePrefix}/`)) {
+						return rejectUpgrade(socket, 404, "Not Found");
+					}
+					requestPath = requestPath.substring(basePrefix.length);
 				}
 
-				try {
-					let expectedAudience: string | undefined;
-					try {
-						const host =
-							req.headers["x-forwarded-host"] ||
-							req.headers.host ||
-							"localhost";
-						let proto = req.headers["x-forwarded-proto"] || "http";
-						if (proto === "ws") proto = "http";
-						if (proto === "wss") proto = "https";
-						expectedAudience = `${proto}://${host}${basePrefix}`;
-					} catch (_) {}
-					jwtPayload = await verifyToken(token, expectedAudience);
+				const routeMatch = requestPath.match(/^\/route\/([^/]+)(.*)$/);
+				if (!routeMatch) {
+					return rejectUpgrade(socket, 400, "Bad Request");
+				}
 
-					const requiredScope = config.auth.requiredReadScope;
+				const workspaceId = routeMatch[1]!;
+				logger.info(
+					"Handling WebSocket upgrade request for workspace {workspaceId} path {path}",
+					{ workspaceId, path: routeMatch[2] || "/" },
+				);
+
+				let token: string | null = null;
+				let tokenSource: "bearer" | "query" | "cookie" | null = null;
+				let jwtPayload: Record<string, unknown> | undefined;
+				let usedSessionCookie = false;
+				let invalidIdentityError: InvalidUserIdentityError | undefined;
+				let authError: Error | null = null;
+				let preRefreshed: ProxyRefreshAttemptResult | null = null;
+				const clearCookiesOnReject: string[] = [];
+
+				const wsRequestMeta = {
+					headers: req.headers,
+					protocol: req.socket?.encrypted ? "https" : "http",
+					socket: req.socket,
+					server: app,
+				};
+				const secureCookie = resolveCookieSecure(wsRequestMeta);
+
+				if (config.auth.enabled) {
+					const authHeader = req.headers.authorization;
 					if (
-						requiredScope &&
-						!hasRequiredScope(
-							jwtPayload,
-							requiredScope,
-							config.auth.scopeJsonPath,
-						)
+						typeof authHeader === "string" &&
+						authHeader.toLowerCase().startsWith("bearer ")
 					) {
-						logger.warn(
-							"WebSocket upgrade failed: Missing scope {requiredScope}",
-							{ requiredScope },
-						);
-						socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-						socket.destroy();
-						return;
+						token = authHeader.substring(7);
+						tokenSource = "bearer";
+					} else {
+						try {
+							const urlObj = new URL(url, "http://localhost");
+							const queryToken = urlObj.searchParams.get("token");
+							if (queryToken) {
+								token = queryToken;
+								tokenSource = "query";
+							}
+						} catch (_) {}
+						if (!token) {
+							const cookieToken = extractTokenFromCookie(
+								req.headers.cookie,
+								"nocr_token",
+							);
+							if (cookieToken) {
+								token = cookieToken;
+								tokenSource = "cookie";
+							}
+						}
 					}
 
-					const requiredRole = config.auth.requiredReadRole;
+					const sessKey = getSessionKey();
+					const trySessCookie = () => {
+						if (!sessKey) return false;
+						const sessCookie = extractTokenFromCookie(
+							req.headers.cookie,
+							"nocr_sess",
+						);
+						if (!sessCookie) return false;
+						const verifiedSess = verifySessionCookie(sessCookie, sessKey);
+						if (!verifiedSess) return false;
+						jwtPayload = reconstructSessionPayload(
+							verifiedSess.sub,
+							verifiedSess.roles,
+							verifiedSess.scopes,
+						);
+						usedSessionCookie = true;
+						authError = null;
+						return true;
+					};
+
+					if (!token && sessKey) {
+						trySessCookie();
+					}
+
+					if (!jwtPayload && token) {
+						try {
+							let expectedAudience: string | undefined;
+							try {
+								const { host, proto } = getRequestHostAndProto(wsRequestMeta);
+								expectedAudience = `${proto}://${host}${basePrefix}`;
+							} catch (_) {}
+							jwtPayload = await verifyToken(token, expectedAudience);
+							extractUserIdentity(jwtPayload, config.auth.subJsonPath);
+						} catch (err) {
+							if (err instanceof InvalidUserIdentityError) {
+								invalidIdentityError = err;
+								jwtPayload = undefined;
+								token = null;
+								authError = err;
+							} else {
+								authError = err instanceof Error ? err : new Error(String(err));
+								jwtPayload = undefined;
+								token = null;
+							}
+						}
+					}
+
+					// Authorize via nocr_sess BEFORE attempting nocr_refresh so unauthorized
+					// callers cannot burn single-use refresh tokens prior to receiving 403.
 					if (
-						requiredRole &&
-						!hasRequiredRole(
-							jwtPayload,
-							requiredRole,
-							config.auth.rolesJsonPath,
-						)
+						!jwtPayload &&
+						!invalidIdentityError &&
+						tokenSource === "cookie" &&
+						sessKey
 					) {
-						logger.warn(
-							"WebSocket upgrade failed: Missing role {requiredRole}",
-							{
-								requiredRole,
-							},
-						);
-						socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-						socket.destroy();
-						return;
+						trySessCookie();
 					}
 
-					try {
-						userSub = extractUserIdentity(jwtPayload, config.auth.subJsonPath);
-					} catch (_err) {
-						logger.warn(
-							"WebSocket upgrade failed: Could not extract user identity",
+					if (!jwtPayload && !invalidIdentityError && sessKey) {
+						const refreshCookie = extractTokenFromCookie(
+							req.headers.cookie,
+							"nocr_refresh",
 						);
-						socket.write(
-							"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n",
-						);
-						socket.destroy();
-						return;
+						if (refreshCookie) {
+							const decryptedRefresh = decryptRefreshToken(
+								refreshCookie,
+								sessKey,
+							);
+							if (decryptedRefresh) {
+								try {
+									const result = await performTokenRefresh(
+										wsRequestMeta,
+										decryptedRefresh,
+										sessKey,
+										basePrefix,
+									);
+									extractUserIdentity(
+										result.jwtPayload,
+										config.auth.subJsonPath,
+									);
+									jwtPayload = result.jwtPayload;
+									token = result.token;
+									authError = null;
+									preRefreshed = result;
+								} catch (err) {
+									if (err instanceof InvalidUserIdentityError) {
+										invalidIdentityError = err;
+										jwtPayload = undefined;
+										token = null;
+										authError = err;
+									} else if (
+										err instanceof OidcRefreshError &&
+										err.isDefinitiveRejection
+									) {
+										clearCookiesOnReject.push(
+											formatClearCookie(
+												"nocr_refresh",
+												`${basePrefix}/`,
+												secureCookie,
+											),
+										);
+									}
+								}
+							}
+						}
 					}
-				} catch (err) {
+				}
+
+				const ns = resolveNamespace(undefined, MODE, DEFAULT_NAMESPACE);
+				const k8sCtx = deps.getK8sContext();
+
+				const resolution = await authorizeAndResolveWorkspaceProxy({
+					k8sContext: k8sCtx,
+					namespace: ns,
+					workspaceId,
+					rawPath: url,
+					method: req.method || "GET",
+					isWebSocket: true,
+					jwtPayload,
+					rawToken: token,
+					usedSessionCookie,
+					basePrefix,
+					invalidIdentityError,
+					authError,
+					attemptRefresh: async () => {
+						const sessKey = getSessionKey();
+						const refreshCookie = extractTokenFromCookie(
+							req.headers.cookie,
+							"nocr_refresh",
+						);
+						if (!sessKey || !refreshCookie) return null;
+						const decryptedRefresh = decryptRefreshToken(
+							refreshCookie,
+							sessKey,
+						);
+						if (!decryptedRefresh) return null;
+						try {
+							const result = await performTokenRefresh(
+								wsRequestMeta,
+								decryptedRefresh,
+								sessKey,
+								basePrefix,
+							);
+							extractUserIdentity(result.jwtPayload, config.auth.subJsonPath);
+							return result;
+						} catch (err) {
+							if (err instanceof InvalidUserIdentityError) {
+								throw err;
+							}
+							if (
+								err instanceof OidcRefreshError &&
+								err.isDefinitiveRejection
+							) {
+								clearCookiesOnReject.push(
+									formatClearCookie(
+										"nocr_refresh",
+										`${basePrefix}/`,
+										secureCookie,
+									),
+								);
+							}
+							return null;
+						}
+					},
+				});
+
+				let setCookiesForResponse: string[] = [];
+				const getExtraCookieHeaders = () =>
+					(setCookiesForResponse.length > 0
+						? setCookiesForResponse
+						: clearCookiesOnReject
+					).map((c) => `Set-Cookie: ${c}`);
+
+				const effectiveRefreshed = resolution.refreshed ?? preRefreshed;
+				const sessKey = getSessionKey();
+				setCookiesForResponse =
+					effectiveRefreshed && sessKey
+						? buildUpgradeRefreshCookies({
+								refreshed: effectiveRefreshed,
+								sessKey,
+								basePrefix,
+								workspaceId,
+								secureCookie,
+								includeTokenCookie: resolution.ok,
+							})
+						: clearCookiesOnReject;
+
+				if (!resolution.ok) {
 					logger.warn(
-						"WebSocket upgrade failed: Token verification failed: {error}",
+						"WebSocket upgrade rejected ({status} {error}): {message}",
 						{
-							error: err instanceof Error ? err.message : String(err),
+							status: resolution.status,
+							error: resolution.error,
+							message: resolution.message,
 						},
 					);
-					socket.write(
-						"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n",
+					const extraHeaders: string[] = [];
+					if (resolution.status === 405 && resolution.allowMethods?.length) {
+						extraHeaders.push(`Allow: ${resolution.allowMethods.join(", ")}`);
+					}
+					extraHeaders.push(...getExtraCookieHeaders());
+					return rejectUpgrade(
+						socket,
+						resolution.status,
+						resolution.error,
+						extraHeaders,
 					);
-					socket.destroy();
+				}
+
+				const { podIP, port, upstreamPath } = resolution;
+				const portNum = Number(port);
+				if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+					logger.warn(
+						"WebSocket upgrade rejected: invalid target port {port}",
+						{ port },
+					);
+					return rejectUpgrade(
+						socket,
+						502,
+						"Bad Gateway",
+						getExtraCookieHeaders(),
+					);
+				}
+
+				if (socket.destroyed) {
+					logger.debug(
+						"WebSocket client socket destroyed before upstream connect; aborting",
+					);
 					return;
 				}
-			}
 
-			try {
-				// 3. Status and Ownership Checks
-				const podSub = pod.metadata?.labels?.[ANNOTATION_KEYS.USER_SUB];
+				logger.info(
+					"Proxying WebSocket to upstream {podIP}:{port} path {upstreamPath} (socket constructor: {ctor})",
+					{
+						podIP,
+						port: portNum,
+						upstreamPath,
+						ctor: socket?.constructor?.name || "unknown",
+					},
+				);
 
-				if (config.auth.enabled && !isNoAuth) {
-					let allowed = false;
-					const visibility = matchedApi?.visibility ?? "private";
+				if (typeof socket.setNoDelay === "function") {
+					socket.setNoDelay(true);
+				}
+				if (typeof socket.pause === "function") {
+					socket.pause();
+				}
 
-					if (visibility === "internal") {
-						allowed = true;
-					} else if (visibility === "admin") {
-						const _isOwner = userSub === podSub;
-						let _hasAdminScope = false;
-						try {
-							const adminScope = config.auth.requiredAdminScope;
-							_hasAdminScope =
-								!adminScope ||
-								hasRequiredScope(
-									jwtPayload,
-									adminScope,
-									config.auth.scopeJsonPath,
-								);
-						} catch (_) {}
-						let _hasAdminRole = false;
-						try {
-							const adminRole = config.auth.adminRole;
-							_hasAdminRole =
-								!adminRole ||
-								hasRequiredRole(
-									jwtPayload,
-									adminRole,
-									config.auth.rolesJsonPath,
-								);
-						} catch (_) {}
-						allowed = _isOwner || (_hasAdminScope && _hasAdminRole);
-					} else if (visibility.startsWith("scope:")) {
-						const requiredScope = visibility.substring(6).trim();
-						allowed = hasRequiredScope(
-							jwtPayload,
-							requiredScope,
-							config.auth.scopeJsonPath,
-							true,
-						);
-					} else if (visibility.startsWith("role:")) {
-						const requiredRole = visibility.substring(5).trim();
-						allowed = hasRequiredRole(
-							jwtPayload,
-							requiredRole,
-							config.auth.rolesJsonPath,
-						);
-					} else if (visibility === "private") {
-						allowed = userSub === podSub;
-					} else {
-						const isOwner = userSub === podSub;
-						const subjects = visibility.split(",").map((s: string) => s.trim());
-						allowed = isOwner || subjects.includes(userSub);
-					}
-
-					if (!allowed) {
-						logger.warn(
-							"WebSocket upgrade failed: Forbidden owner mismatch or visibility block",
-							{
-								visibility,
-								podSub,
-								userSub,
-							},
-						);
-						socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-						socket.destroy();
+				const proxyTimeoutMs = config.server.proxyTimeout;
+				upstreamSocket = net.connect(portNum, podIP, () => {
+					if (!upstreamSocket) return;
+					if (socket.destroyed) {
+						upstreamSocket.destroy();
 						return;
 					}
-				}
+					if (typeof upstreamSocket.setNoDelay === "function") {
+						upstreamSocket.setNoDelay(true);
+					}
 
-				if (pod.status?.phase !== "Running") {
-					logger.warn("WebSocket upgrade failed: Pod is in phase {phase}", {
-						phase: pod.status?.phase,
+					const fullUpstreamPath = upstreamPath + query;
+					if (hasControlChars(fullUpstreamPath)) {
+						upstreamSocket.destroy();
+						return rejectUpgrade(
+							socket,
+							400,
+							"Bad Request",
+							getExtraCookieHeaders(),
+						);
+					}
+
+					const headersToSend = buildSanitizedUpstreamHeaders({
+						incomingHeaders: req.headers,
+						annotations: resolution.annotations,
+						jwtPayload: resolution.jwtPayload,
+						rawToken: resolution.rawToken,
+						isAdmin: resolution.isAdmin,
 					});
-					socket.write(
-						"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
-					);
-					socket.destroy();
-					return;
-				}
+					const hostAddr = podIP.includes(":") ? `[${podIP}]` : podIP;
+					headersToSend.host = `${hostAddr}:${portNum}`;
 
-				const ip = pod.status?.podIP;
-				if (!ip) {
-					logger.warn("WebSocket upgrade failed: Pod IP not assigned");
-					socket.write(
-						"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
-					);
-					socket.destroy();
-					return;
-				}
-				podIP = ip;
-				port = String(port);
-				upstreamPath = rewrittenPath;
-
-				// Check if pod uses SUBFOLDER prefix (e.g. for KasmVNC / Obsidian GUI workspaces).
-				const envs = pod.spec?.containers?.[0]?.env || [];
-				const hasSubfolder = envs.some(
-					(e: any) => e.name === "SUBFOLDER" && e.value,
-				);
-				if (hasSubfolder && upstreamPath === subpath) {
-					upstreamPath = `/route/${workspaceId}${subpath}`;
-				}
-			} catch (err) {
-				logger.error("Failed to list pods during WebSocket upgrade: {error}", {
-					error: err,
-				});
-				socket.write(
-					"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n",
-				);
-				socket.destroy();
-				return;
-			}
-
-			logger.info(
-				"Proxying WebSocket to upstream {podIP}:{port} path {upstreamPath} (socket constructor: {ctor})",
-				{
-					podIP,
-					port,
-					upstreamPath,
-					ctor: socket?.constructor?.name || "unknown",
-				},
-			);
-
-			if (typeof socket.setNoDelay === "function") {
-				socket.setNoDelay(true);
-			}
-
-			upstreamSocket = net.connect(Number(port), podIP, () => {
-				if (upstreamSocket && typeof upstreamSocket.setNoDelay === "function") {
-					upstreamSocket.setNoDelay(true);
-				}
-
-				const fullUpstreamPath = upstreamPath + query;
-				let rawRequest = `${req.method} ${fullUpstreamPath} HTTP/${req.httpVersion}\r\n`;
-
-				const headersToSend = { ...req.headers };
-				headersToSend.host = `${podIP}:${port}`;
-				const annotations = pod.metadata?.annotations || {};
-				const authMode = annotations[ANNOTATION_KEYS.WORKSPACE_AUTH_MODE] || "";
-				const modes = authMode
-					.split(",")
-					.map((m: string) => m.trim().toLowerCase());
-
-				const injectHeaders =
-					config.auth.enabled || modes.includes("inject-headers");
-
-				if (injectHeaders) {
-					if (jwtPayload) {
-						const finalUserSub =
-							userSub !== "anonymous" ? userSub : jwtPayload.sub || "anonymous";
-						headersToSend["x-user-sub"] = finalUserSub;
-						const roles = jwtPayload.realm_access?.roles || jwtPayload.roles;
-						if (roles) {
-							headersToSend["x-user-roles"] = Array.isArray(roles)
-								? roles.join(",")
-								: String(roles);
+					let rawRequest = `${req.method || "GET"} ${fullUpstreamPath} HTTP/${req.httpVersion || "1.1"}\r\n`;
+					for (const [key, value] of Object.entries(headersToSend)) {
+						if (value === undefined) continue;
+						const strVal = String(value);
+						if (hasControlChars(key) || hasControlChars(strVal)) {
+							upstreamSocket.destroy();
+							return rejectUpgrade(
+								socket,
+								400,
+								"Bad Request",
+								getExtraCookieHeaders(),
+							);
 						}
+						rawRequest += `${key}: ${strVal}\r\n`;
 					}
-					if (token) {
-						if (config.auth.injectWorkspaceJwt) {
-							headersToSend["x-workspace-jwt"] = token;
-						}
-						headersToSend.authorization = `Bearer ${token}`;
-					}
-				}
+					rawRequest += "\r\n";
 
-				for (const [key, value] of Object.entries(headersToSend)) {
-					if (Array.isArray(value)) {
-						for (const val of value) {
-							rawRequest += `${key}: ${val}\r\n`;
-						}
-					} else if (value !== undefined) {
-						rawRequest += `${key}: ${value}\r\n`;
-					}
-				}
-				rawRequest += "\r\n";
-
-				if (upstreamSocket) {
 					logger.info(
 						"WebSocket proxy: writing request to upstream:\n{rawRequest}",
-						{ rawRequest },
+						{ rawRequest: redactUpgradeRequestForLog(rawRequest) },
 					);
 					upstreamSocket.write(rawRequest);
 
-					if (head && head.length > 0) {
-						logger.info(
-							"WebSocket proxy: writing head of length {length} to upstream",
-							{ length: head.length },
-						);
-						upstreamSocket.write(head);
-					}
-				}
-
-				let handshakeComplete = false;
-				for (const buf of clientBuffer) {
-					if (upstreamSocket) {
+					// Flush buffered client data (including `head` pushed once at start) in FIFO order
+					for (const buf of clientBuffer) {
 						upstreamSocket.write(buf);
 					}
-				}
-				clientBuffer.length = 0;
+					clientBuffer.length = 0;
+					upstreamConnected = true;
 
-				if (upstreamSocket) {
+					let handshakeBuf: Buffer = Buffer.alloc(0);
+					const writeToClient = (data: Buffer) => {
+						const ok = socket.write(data);
+						if (
+							ok === false &&
+							upstreamSocket &&
+							typeof upstreamSocket.pause === "function"
+						) {
+							upstreamSocket.pause();
+							socket.once("drain", () => {
+								if (
+									upstreamSocket &&
+									!upstreamSocket.destroyed &&
+									typeof upstreamSocket.resume === "function"
+								) {
+									upstreamSocket.resume();
+								}
+							});
+						}
+					};
+
 					upstreamSocket.on("data", (chunk: any) => {
+						const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 						logger.info(
 							"WebSocket proxy: upstream sent {length} bytes: {preview}",
 							{
-								length: chunk.length,
-								preview: chunk
-									.slice(0, 100)
+								length: buf.length,
+								preview: buf
+									.subarray(0, 100)
 									.toString()
 									.trim()
 									.replace(/\r\n/g, "\\r\\n"),
 							},
 						);
 						if (!handshakeComplete) {
-							handshakeComplete = true;
-							socket.write(chunk);
+							if (setCookiesForResponse.length > 0) {
+								handshakeBuf = Buffer.concat([handshakeBuf, buf]);
+								const headerEndIdx = handshakeBuf.indexOf("\r\n\r\n");
+								if (headerEndIdx === -1) {
+									if (handshakeBuf.length > 65536) {
+										upstreamSocket?.destroy();
+										return rejectUpgrade(
+											socket,
+											502,
+											"Bad Gateway",
+											getExtraCookieHeaders(),
+										);
+									}
+									return;
+								}
+								handshakeComplete = true;
+								const headerPart = handshakeBuf.subarray(0, headerEndIdx);
+								const rest = handshakeBuf.subarray(headerEndIdx + 4);
+								handshakeBuf = Buffer.alloc(0);
+
+								const headerText = headerPart.toString("latin1");
+								const isHttpResponse = /^HTTP\/\d\.\d\s+\d{3}\b/i.test(
+									headerText,
+								);
+								if (isHttpResponse) {
+									const cookieLines = setCookiesForResponse
+										.map((c) => `Set-Cookie: ${c}`)
+										.join("\r\n");
+									writeToClient(
+										Buffer.concat([
+											headerPart,
+											Buffer.from(`\r\n${cookieLines}\r\n\r\n`, "latin1"),
+											rest,
+										]),
+									);
+								} else {
+									writeToClient(
+										Buffer.concat([headerPart, Buffer.from("\r\n\r\n"), rest]),
+									);
+								}
+							} else {
+								handshakeComplete = true;
+								writeToClient(buf);
+							}
 							if (typeof socket.resume === "function") {
 								logger.info(
 									"WebSocket proxy: handshake complete, resuming client socket",
 								);
 								socket.resume();
-							} else {
-								logger.info(
-									"WebSocket proxy: client socket does not support resume",
-								);
 							}
 						} else {
-							socket.write(chunk);
+							writeToClient(buf);
 						}
 					});
-				}
-			});
+				});
 
-			upstreamSocket.on("error", (err: any) => {
-				logger.error("WebSocket upstream socket error: {error}", {
+				upstreamSocket.setTimeout(proxyTimeoutMs);
+				upstreamSocket.on("timeout", () => {
+					logger.warn("WebSocket upstream socket timed out after {timeout}ms", {
+						timeout: proxyTimeoutMs,
+					});
+					if (!handshakeComplete) {
+						rejectUpgrade(
+							socket,
+							504,
+							"Gateway Timeout",
+							getExtraCookieHeaders(),
+						);
+					} else {
+						socket.destroy();
+					}
+					upstreamSocket?.destroy();
+				});
+
+				upstreamSocket.on("error", (err: any) => {
+					logger.error("WebSocket upstream socket error: {error}", {
+						error: err,
+					});
+					if (!handshakeComplete) {
+						rejectUpgrade(socket, 502, "Bad Gateway", getExtraCookieHeaders());
+					} else {
+						socket.destroy();
+					}
+				});
+
+				socket.on("error", (err: any) => {
+					logger.debug("WebSocket client socket error: {error}", {
+						error: err,
+					});
+					if (upstreamSocket) {
+						upstreamSocket.destroy();
+					}
+				});
+
+				upstreamSocket.on("close", () => {
+					logger.info("WebSocket proxy: upstream socket closed");
+					socket.destroy();
+				});
+
+				socket.on("close", () => {
+					logger.info("WebSocket proxy: client socket closed");
+					if (upstreamSocket) {
+						upstreamSocket.destroy();
+					}
+				});
+			} catch (err) {
+				logger.error("Unexpected WebSocket upgrade handler error: {error}", {
 					error: err,
 				});
-				socket.destroy();
-			});
-
-			socket.on("error", (err: any) => {
-				logger.debug("WebSocket client socket error: {error}", { error: err });
-				if (upstreamSocket) {
+				if (upstreamSocket && !upstreamSocket.destroyed) {
 					upstreamSocket.destroy();
 				}
-			});
+				rejectUpgrade(socket, 502, "Bad Gateway");
+			}
+		};
 
-			upstreamSocket.on("close", () => {
-				logger.info("WebSocket proxy: upstream socket closed");
-				socket.destroy();
+		void runUpgrade().catch((err) => {
+			logger.error("Unhandled WebSocket upgrade rejection: {error}", {
+				error: err,
 			});
-
-			socket.on("close", () => {
-				logger.info("WebSocket proxy: client socket closed");
-				if (upstreamSocket) {
-					upstreamSocket.destroy();
-				}
-			});
-		})();
+			rejectUpgrade(socket, 502, "Bad Gateway");
+		});
 	}
 
+	const noopUpgradeListener = () => {};
 	const originalEmit = app.server.emit;
 	app.server.emit = function (this: any, event: string, ...args: any[]) {
 		if (event === "upgrade") {
@@ -561,21 +783,33 @@ export function registerUpgradeHandler(
 			const socket = args[1];
 			const head = args[2];
 			const url = req.url || "";
-			let requestPath = url;
-			const qIndex = requestPath.indexOf("?");
-			if (qIndex !== -1) {
-				requestPath = requestPath.substring(0, qIndex);
-			}
-			if (basePrefix && requestPath.startsWith(basePrefix)) {
-				requestPath = requestPath.substring(basePrefix.length);
-			}
-			if (requestPath.match(/^\/route\/([a-zA-Z0-9_-]+)/)) {
+			const qIndex = url.indexOf("?");
+			const pathname = qIndex !== -1 ? url.substring(0, qIndex) : url;
+
+			if (basePrefix) {
+				if (pathname.startsWith(`${basePrefix}/`)) {
+					const stripped = pathname.substring(basePrefix.length);
+					if (stripped.startsWith("/route/")) {
+						handleUpgradeRequest(req, socket, head);
+						return true;
+					}
+				}
+			} else if (pathname.startsWith("/route/")) {
 				handleUpgradeRequest(req, socket, head);
 				return true;
 			}
+
+			const hasUserUpgradeListeners = app.server
+				.listeners("upgrade")
+				.some((fn: any) => fn !== noopUpgradeListener);
+			if (hasUserUpgradeListeners) {
+				return originalEmit.apply(this, [event, ...args] as any);
+			}
+			rejectUpgrade(socket, 404, "Not Found");
+			return true;
 		}
 		return originalEmit.apply(this, [event, ...args] as any);
 	};
 
-	app.server.on("upgrade", () => {});
+	app.server.on("upgrade", noopUpgradeListener);
 }

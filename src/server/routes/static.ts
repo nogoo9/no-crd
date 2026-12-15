@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path, { join } from "node:path";
 import fastifyStatic from "@fastify/static";
+import { getLogger } from "@logtape/logtape";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { config } from "~/config/index.js";
 import {
@@ -10,6 +11,8 @@ import {
 } from "~/server/helpers.js";
 import { loadErrorHtml, loadUiHtml } from "~/ui/index.js";
 import type { RouteDeps } from "./index.js";
+
+const logger = getLogger(["nogoo9", "routes", "static"]);
 
 export async function registerStaticRoutes(
 	api: FastifyInstance,
@@ -24,6 +27,7 @@ export async function registerStaticRoutes(
 		prefix: "/ui/",
 		name: "ui",
 		index: false,
+		dotfiles: "deny",
 		decorateReply: false,
 		setHeaders: (res: any) => {
 			for (const [k, v] of Object.entries(CORS_HEADERS)) {
@@ -46,9 +50,10 @@ export async function registerStaticRoutes(
 			setCorsHeaders(reply);
 			return reply.send(html);
 		} catch (err) {
+			logger.error("Failed to load UI HTML: {error}", { error: err });
 			reply.status(500);
 			setCorsHeaders(reply);
-			return reply.send(err instanceof Error ? err.message : String(err));
+			return reply.send("Internal Server Error");
 		}
 	};
 
@@ -62,9 +67,10 @@ export async function registerStaticRoutes(
 			setCorsHeaders(reply);
 			return reply.send(html);
 		} catch (err) {
+			logger.error("Failed to load error HTML: {error}", { error: err });
 			reply.status(500);
 			setCorsHeaders(reply);
-			return reply.send(err instanceof Error ? err.message : String(err));
+			return reply.send("Internal Server Error");
 		}
 	};
 
@@ -72,6 +78,11 @@ export async function registerStaticRoutes(
 	api.get("/ui", uiHtmlHandler);
 	api.get("/ui/", uiHtmlHandler);
 	api.get("/error.html", errorHtmlHandler);
+	api.get("/ui/error.html", errorHtmlHandler);
+	api.get("/favicon.ico", async (_request, reply) => {
+		setCorsHeaders(reply);
+		return reply.status(204).send();
+	});
 
 	// Static documentation site
 	const docsEnvDir = config.ui.docsDir;
@@ -102,6 +113,7 @@ export async function registerStaticRoutes(
 		name: "docs",
 		extensions: ["html"],
 		index: "index.html",
+		dotfiles: "deny",
 		decorateReply: false,
 		setHeaders: (res: any) => {
 			for (const [k, v] of Object.entries(CORS_HEADERS)) {
@@ -115,6 +127,7 @@ export async function registerStaticRoutes(
 	} as any);
 
 	api.get("/docs", async (_request, reply) => {
+		setCorsHeaders(reply);
 		return reply.redirect(`${basePrefix}/docs/`);
 	});
 }

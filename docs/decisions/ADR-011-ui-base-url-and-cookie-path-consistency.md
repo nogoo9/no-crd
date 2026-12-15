@@ -58,10 +58,12 @@ Analysis confirmed that cookie paths are **consistent** between set and clear op
 
 | Operation | Location | Cookie Path |
 |-----------|----------|-------------|
-| **Set** `nocr_token` | `proxy.ts` onResponse | `Path=${basePrefix}/route/${id}/` |
-| **Clear** `nocr_token` | `mcp.ts` logoutHandler | `Path=${basePrefix}/route/${id}/` |
-| **Set** `nocr_sess` | `auth.ts` preHandler | `Path=/` |
-| **Clear** `nocr_sess` | `mcp.ts` logoutHandler | `Path=/` |
+| **Set** `nocr_token` | `proxy.ts` / `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/route/${id}/` |
+| **Clear** `nocr_token` | `mcp.ts` / `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/route/${id}/` |
+| **Set** `nocr_sess` | `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
+| **Clear** `nocr_sess` | `mcp.ts` logoutHandler | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
+| **Set** `nocr_refresh` | `mcp.ts` / `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
+| **Clear** `nocr_refresh` | `mcp.ts` / `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
 
 Both set and clear use the same paths (with `basePrefix` for workspace-scoped cookies). This works because:
 
@@ -98,4 +100,6 @@ Both set and clear use the same paths (with `basePrefix` for workspace-scoped co
 
 | Date | Change |
 |------|--------|
+| 2026-12-15 | Aligned `nocr_sess` and `nocr_refresh` `Path` across all set/clear sites (`auth.ts`, `proxy-auth.ts`, `mcp.ts`) to `${basePrefix}/` (`/` when `basePrefix === ""`) per ADR-019. |
+| 2026-12-11 | Added `AUTH_COOKIE_SECURE` (`auto`/`true`/`false`) + `TRUST_PROXY` handling so `Path`-matched set/clear cookie attributes (including `Secure` via `formatCookie()`/`formatClearCookie()` and `appendSetCookie()` deduplication) stay aligned behind TLS-terminating Ingress/proxies. |
 | 2026-06-13 | Updated cookie path table to reflect that `nocr_token` now uses `${basePrefix}/route/${id}/` (with basePrefix), as corrected by ADR-019. Updated Alternative A to note it was later adopted. Added cross-reference to ADR-019. |

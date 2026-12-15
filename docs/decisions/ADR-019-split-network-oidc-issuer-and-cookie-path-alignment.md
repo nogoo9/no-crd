@@ -34,3 +34,9 @@ In the `nogoo9/no-crd` platform, OIDC authentication has been extended to suppor
 - **Robust Token Refresh**: Token refresh operations succeed transparently behind the gateway proxy without throwing validation conflicts.
 - **Consistent Issuer Verification**: Token issuers match regardless of the routing layer or client type used for the handshake.
 - **Accurate Browser Scoping**: Path-scoped cookies are correctly handled by the browser, preserving session integrity when users navigate workspaces.
+
+## Amendments
+
+| Date | Change |
+|------|--------|
+| 2026-12-11 | Enforced `OAUTH_SERVER_TOKEN_URL` server-side precedence over `OAUTH_TOKEN_URL` in gateway `performTokenRefresh()` so split-network cluster refreshes target internal Keycloak DNS rather than localhost/external browser URLs, and aligned `Set-Cookie` merging (`appendSetCookie`) + `AUTH_COOKIE_SECURE`/`TRUST_PROXY` consistency. |

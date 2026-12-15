@@ -69,3 +69,4 @@ Issue a **stateless, HMAC-signed session cookie** (`nocr_sess`) containing a min
 | Date | Change |
 |------|--------|
 | 2026-06-13 | Corrected "5-step cascade" to "4-step cascade". `PROXY_SESSION_SECRET` and `JWT_SECRET` are merged into a single `config.auth.sessionSecret` field in the implementation, making them one resolution step. Added k8s Secret 409-conflict retry detail and cross-reference to ADR-003 for peer discovery. |
+| 2026-12-11 | Extended `nocr_sess` payload with `scopes: string[]` (`{ sub, roles, scopes, iat, exp }`) so session-authenticated requests fail closed on `hasRequiredScope`; legacy cookies missing `scopes` are rejected cleanly (`401`/`nocr_refresh`). Added `AUTH_COOKIE_SECURE` (`auto`/`true`/`false`) + `TRUST_PROXY` support. |

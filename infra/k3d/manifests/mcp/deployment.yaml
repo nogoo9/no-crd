@@ -31,6 +31,8 @@ spec:
               value: http
             - name: PORT
               value: "3000"
+            - name: INTERNAL_PORT
+              value: "3001"
             - name: NAMESPACE
               value: nogoo9
             - name: THEMES_CONFIGMAP
@@ -77,6 +79,7 @@ spec:
               value: "$.custom_user_id"
           ports:
             - containerPort: 3000
+            - containerPort: 3001
           readinessProbe:
             httpGet:
               path: /nocr/healthz

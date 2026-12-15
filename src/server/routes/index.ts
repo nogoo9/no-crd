@@ -23,7 +23,16 @@ export interface RouteDeps {
 	getK8sContext: () => any;
 	getMcpServerAndTransport: (
 		req: Request,
-	) => Promise<{ server: any; transport: any }>;
+		ownerSub?: string,
+	) => Promise<
+		| { ok: true; server: any; transport: any; isStateless: boolean }
+		| {
+				ok: false;
+				status: 400 | 401 | 403 | 404 | 405;
+				message: string;
+				allow?: string;
+		  }
+	>;
 	distDir: string;
 }
 

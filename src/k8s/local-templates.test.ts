@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	listLocalTemplates,
@@ -232,5 +233,128 @@ spec:
 		const tmpl = readLocalTemplate(TEST_DIR, "priority");
 		expect(tmpl).not.toBeNull();
 		expect(tmpl!.name).toBe("priority-yaml");
+	});
+
+	test("rejects path traversal, separators, and sibling-prefix directory bypasses", () => {
+		const siblingDir = `${TEST_DIR}-evil`;
+		mkdirSync(siblingDir, { recursive: true });
+		try {
+			writeFileSync(
+				join(siblingDir, "secret.yaml"),
+				`metadata:
+  name: secret
+spec:
+  containers:
+    - name: a
+      image: b
+`,
+			);
+			expect(
+				readLocalTemplate(TEST_DIR, "../__test_templates__-evil/secret"),
+			).toBeNull();
+			expect(
+				readLocalTemplate(TEST_DIR, "..\\__test_templates__-evil\\secret"),
+			).toBeNull();
+			expect(readLocalTemplate(TEST_DIR, "sub/workspace-terminal")).toBeNull();
+			expect(readLocalTemplate(TEST_DIR, "workspace..terminal")).toBeNull();
+		} finally {
+			rmSync(siblingDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("Local Templates Edge Cases & Validation", () => {
+	test("parseSpecString rejects empty, comment-only, null, primitive, and array specs, and accepts YAML flow objects", () => {
+		for (const bad of [
+			"",
+			"   ",
+			"# comment only",
+			"null",
+			"42",
+			"hello",
+			"- item1\n- item2",
+			"[1, 2]",
+		]) {
+			expect(() => parseSpecString(bad)).toThrow(/Invalid pod spec/);
+		}
+		expect(
+			parseSpecString("{ containers: [{ name: a, image: alpine }] }"),
+		).toEqual({
+			containers: [{ name: "a", image: "alpine" }],
+		});
+	});
+
+	test("parseTemplateContent rejects non-object roots/specs/metadata and strips unsafe keys", () => {
+		expect(() => parseTemplateContent("- item", "arr.yaml")).toThrow(
+			/expected an object/,
+		);
+		expect(() => parseTemplateContent("null", "null.yaml")).toThrow(
+			/expected an object/,
+		);
+		expect(() =>
+			parseTemplateContent("metadata: {}\nspec: [1, 2]\n", "arr-spec.yaml"),
+		).toThrow(/missing or invalid 'spec' field/);
+		expect(() =>
+			parseTemplateContent("metadata: invalid\nspec: {}\n", "bad-meta.yaml"),
+		).toThrow(/'metadata' must be an object/);
+		expect(() =>
+			parseTemplateContent(
+				"metadata:\n  annotations: [a, b]\nspec: {}\n",
+				"bad-ann.yaml",
+			),
+		).toThrow(/'metadata.annotations' must be an object/);
+
+		const pollutedJson =
+			'{"metadata":{"name":"safe","annotations":{"__proto__":"bad","ok":"1"},"labels":{"constructor":"bad","team":"core"}},"spec":{"containers":[]}}';
+		const parsed = parseTemplateContent(pollutedJson, "polluted.json");
+		expect(Object.hasOwn(parsed.annotations, "__proto__")).toBe(false);
+		expect(parsed.annotations.ok).toBe("1");
+		expect(Object.hasOwn(parsed.labels ?? {}, "constructor")).toBe(false);
+		expect(parsed.labels?.team).toBe("core");
+	});
+
+	test("listLocalTemplates deduplicates same-stem files (.yaml > .yml > .json) and skips directories", () => {
+		const dir = mkdtempSync(join(tmpdir(), "nocrd-local-tmpl-"));
+		try {
+			mkdirSync(join(dir, "dir-trap.yaml"), { recursive: true });
+			writeFileSync(
+				join(dir, "dup.json"),
+				JSON.stringify({
+					metadata: { name: "dup-json" },
+					spec: { containers: [{ name: "a", image: "json" }] },
+				}),
+			);
+			writeFileSync(
+				join(dir, "dup.yml"),
+				"metadata:\n  name: dup-yml\nspec:\n  containers:\n    - name: a\n      image: yml\n",
+			);
+			writeFileSync(
+				join(dir, "dup.yaml"),
+				"metadata:\n  name: dup-yaml\nspec:\n  containers:\n    - name: a\n      image: yaml\n",
+			);
+
+			const templates = listLocalTemplates(dir);
+			expect(templates).toHaveLength(1);
+			expect(templates[0].name).toBe("dup-yaml");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("readLocalTemplate falls back to scanning directory by metadata.name when stem differs", () => {
+		const dir = mkdtempSync(join(tmpdir(), "nocrd-local-tmpl-scan-"));
+		try {
+			writeFileSync(
+				join(dir, "file-stem.yaml"),
+				"metadata:\n  name: logical-template-name\nspec:\n  containers:\n    - name: app\n      image: alpine\n",
+			);
+
+			const found = readLocalTemplate(dir, "logical-template-name");
+			expect(found).not.toBeNull();
+			expect(found?.name).toBe("logical-template-name");
+			expect(readLocalTemplate(dir, "nonexistent")).toBeNull();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

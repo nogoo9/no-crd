@@ -1,7 +1,7 @@
 {
 	"name": "@nogoo9/no-crd",
 	"mcpName": "io.github.nogoo9/no-crd",
-	"version": "0.18.0",
+	"version": "0.19.0",
 	"license": "Apache-2.0",
 	"description": "Agent-driven, on-demand pod orchestration in Kubernetes (k8s/k3s) without Custom Resource Definitions (CRDs)",
 	"author": "eterna2",
@@ -69,6 +69,7 @@
 		"test:lifecycle": "bun run scripts/test-lifecycle.ts",
 		"test:mcp-cli": "bun run scripts/test-mcp-cli.ts",
 		"test:e2e-ui": "bun run scripts/test-e2e-ui.ts",
+		"test:e2e-ws": "bun build scripts/test-e2e-ws-node.ts --outfile dist/test-e2e-ws-node.mjs --target node && node --test dist/test-e2e-ws-node.mjs",
 		"test:antigravity": "bun run scripts/run-antigravity-test.ts",
 		"update:permissions": "bun run scripts/update-docs.ts",
 		"build:docs": "bun run update:permissions && nice -n 19 env UV_THREADPOOL_SIZE=2 NODE_OPTIONS='--max-old-space-size=1536' typedoc",
@@ -95,15 +96,17 @@
 		"@types/bun": "latest",
 		"@types/react": "^18.3.31",
 		"@types/react-dom": "^18.3.7",
+		"@types/ws": "^8.18.2",
+		"mermaid": "^11.16.0",
 		"react": "^18.3.1",
 		"react-dom": "^18.3.1",
-		"mermaid": "^11.16.0",
 		"typedoc": "^0.28.20",
 		"typedoc-plugin-markdown": "^4.12.0",
 		"typedoc-vitepress-theme": "^1.1.3",
 		"typescript": "^5.9.3",
 		"vitepress": "^1.6.4",
-		"vitepress-plugin-mermaid": "^2.0.17"
+		"vitepress-plugin-mermaid": "^2.0.17",
+		"ws": "^8.21.0"
 	},
 	"overrides": {
 		"vite": "^6.4.2",

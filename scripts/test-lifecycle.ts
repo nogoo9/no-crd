@@ -95,6 +95,11 @@ async function main() {
 			"Create template result:",
 			(createTemplateResult.content as any)?.[0],
 		);
+		if (createTemplateResult.isError) {
+			throw new Error(
+				`create_template failed: ${JSON.stringify(createTemplateResult)}`,
+			);
+		}
 
 		console.log(`\n[2/6] Spawning workspace ${workspaceId}...`);
 		const artifactText = `hello-from-http-echo-server-${workspaceId}`;
@@ -115,6 +120,9 @@ async function main() {
 			},
 		});
 		console.log("Spawn result:", (spawnResult.content as any)?.[0]);
+		if (spawnResult.isError) {
+			throw new Error(`spawn_workspace failed: ${JSON.stringify(spawnResult)}`);
+		}
 
 		console.log(`\n[3/6] Waiting for pod to become ready...`);
 		await new Promise((r) => setTimeout(r, 2000));
@@ -157,10 +165,9 @@ async function main() {
 		const trimmedResponse = response.trim();
 		console.log(`HTTP Response received: "${trimmedResponse}"`);
 		if (trimmedResponse !== artifactText) {
-			console.error(`❌ FAILURE: HTTP Echo server returned incorrect text!`);
-			console.error(`   Expected: "${artifactText}"`);
-			console.error(`   Found:    "${trimmedResponse}"`);
-			process.exit(1);
+			throw new Error(
+				`HTTP Echo server returned incorrect text! Expected "${artifactText}", found "${trimmedResponse}"`,
+			);
 		}
 		console.log("✅ HTTP Echo server response verified.");
 
@@ -173,6 +180,9 @@ async function main() {
 			},
 		});
 		console.log("Stop result:", (stopResult.content as any)?.[0]);
+		if (stopResult.isError) {
+			throw new Error(`stop_workspace failed: ${JSON.stringify(stopResult)}`);
+		}
 
 		console.log(
 			"Waiting for pod to terminate completely (allows preStop to finish syncing)...",
@@ -195,8 +205,7 @@ async function main() {
 				`\n✅ SUCCESS: Echo server logs were successfully synced to S3 on shutdown!`,
 			);
 		} else {
-			console.error(`\n❌ FAILURE: Missing expected log lines in S3 log file`);
-			process.exit(1);
+			throw new Error("Missing expected log lines in S3 log file");
 		}
 
 		// ────────────────────────────────────────────────────────────────────────
@@ -257,6 +266,11 @@ async function main() {
 			"Inline spawn result:",
 			(inlineSpawnResult.content as any)?.[0],
 		);
+		if (inlineSpawnResult.isError) {
+			throw new Error(
+				`Inline spawn_workspace failed: ${JSON.stringify(inlineSpawnResult)}`,
+			);
+		}
 
 		console.log(`\n[2/5] Waiting for inline pod to become ready...`);
 		await new Promise((r) => setTimeout(r, 2000));
@@ -273,12 +287,9 @@ async function main() {
 		const trimmedInlineResponse = inlineResponse.trim();
 		console.log(`Inline HTTP Response received: "${trimmedInlineResponse}"`);
 		if (trimmedInlineResponse !== inlineArtifactText) {
-			console.error(
-				`❌ FAILURE: Inline HTTP Echo server returned incorrect text!`,
+			throw new Error(
+				`Inline HTTP Echo server returned incorrect text! Expected "${inlineArtifactText}", found "${trimmedInlineResponse}"`,
 			);
-			console.error(`   Expected: "${inlineArtifactText}"`);
-			console.error(`   Found:    "${trimmedInlineResponse}"`);
-			process.exit(1);
 		}
 		console.log("✅ Inline HTTP Echo server response verified.");
 
@@ -291,6 +302,11 @@ async function main() {
 			},
 		});
 		console.log("Inline stop result:", (inlineStopResult.content as any)?.[0]);
+		if (inlineStopResult.isError) {
+			throw new Error(
+				`Inline stop_workspace failed: ${JSON.stringify(inlineStopResult)}`,
+			);
+		}
 
 		console.log(
 			"Waiting for inline pod to terminate completely (allows preStop to finish syncing)...",
@@ -313,14 +329,11 @@ async function main() {
 				`\n✅ SUCCESS: Inline echo server logs were successfully synced to S3 on shutdown!`,
 			);
 		} else {
-			console.error(
-				`\n❌ FAILURE: Missing expected log lines in Inline S3 log file`,
-			);
-			process.exit(1);
+			throw new Error("Missing expected log lines in Inline S3 log file");
 		}
 	} catch (err) {
 		console.error("\n❌ ERROR:", err);
-		process.exit(1);
+		process.exitCode = 1;
 	} finally {
 		console.log("\nCleaning up...");
 		try {

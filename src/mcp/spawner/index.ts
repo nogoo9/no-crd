@@ -1,12 +1,15 @@
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { K8sContext } from "~/k8s/index.js";
-import { DEFAULT_NAMESPACE, PodSpecSchema } from "~/k8s/index.js";
+import { config } from "~/config/index.js";
+import { Container, type K8sContext, PodSpecSchema } from "~/k8s/index.js";
 
 // Re-export schemas for external consumers (e.g. templates.ts)
 export { WorkspaceApiSchema } from "./types.js";
-export { reconcileUpgradingWorkspaces } from "./upgrade.js";
+export {
+	reconcileStartupWorkspaces,
+	reconcileUpgradingWorkspaces,
+} from "./upgrade.js";
 
 import {
 	getWorkspaceEventsHandler,
@@ -29,6 +32,9 @@ import {
 
 const APP_URI = "ui://nogoo9/app";
 const UI_META = { ui: { resourceUri: APP_URI } } as const;
+const ContainerOverrideSchema = Container.partial().extend({
+	name: z.string().describe("Container name to match in the spec/template"),
+});
 
 /**
  * Registers workspace management tools (the Spawner subsystem) with the MCP Server.
@@ -60,7 +66,7 @@ export function registerSpawnerTools(
 					namespace: z
 						.string()
 						.optional()
-						.describe(`Namespace (defaults to "${DEFAULT_NAMESPACE}")`),
+						.describe(`Namespace (defaults to "${config.k8s.namespace}")`),
 					jwtPayload: z
 						.record(z.string(), z.unknown())
 						.optional()
@@ -86,7 +92,7 @@ export function registerSpawnerTools(
 					namespace: z
 						.string()
 						.optional()
-						.describe(`Namespace (defaults to "${DEFAULT_NAMESPACE}")`),
+						.describe(`Namespace (defaults to "${config.k8s.namespace}")`),
 					jwtPayload: z
 						.record(z.string(), z.unknown())
 						.optional()
@@ -143,6 +149,20 @@ export function registerSpawnerTools(
 						.record(z.string(), z.string())
 						.optional()
 						.describe("Inline annotations (if templateRef is not provided)"),
+					labels: z
+						.record(z.string(), z.string())
+						.optional()
+						.describe("Additional pod metadata labels"),
+					containerOverrides: z
+						.array(ContainerOverrideSchema)
+						.optional()
+						.describe("Per-container overrides matched by name"),
+					topLevelOverrides: PodSpecSchema.omit({ containers: true })
+						.partial()
+						.optional()
+						.describe(
+							"Pod-level overrides; labels/annotations are deep-merged",
+						),
 					namespace: z.string().optional(),
 					context: z
 						.record(z.string(), z.string())
@@ -174,7 +194,7 @@ export function registerSpawnerTools(
 					namespace: z
 						.string()
 						.optional()
-						.describe(`Namespace (defaults to "${DEFAULT_NAMESPACE}")`),
+						.describe(`Namespace (defaults to "${config.k8s.namespace}")`),
 					jwtPayload: z
 						.record(z.string(), z.unknown())
 						.optional()
@@ -201,7 +221,7 @@ export function registerSpawnerTools(
 					namespace: z
 						.string()
 						.optional()
-						.describe(`Namespace (defaults to "${DEFAULT_NAMESPACE}")`),
+						.describe(`Namespace (defaults to "${config.k8s.namespace}")`),
 					jwtPayload: z
 						.record(z.string(), z.unknown())
 						.optional()
@@ -227,7 +247,7 @@ export function registerSpawnerTools(
 					namespace: z
 						.string()
 						.optional()
-						.describe(`Namespace (defaults to "${DEFAULT_NAMESPACE}")`),
+						.describe(`Namespace (defaults to "${config.k8s.namespace}")`),
 					jwtPayload: z
 						.record(z.string(), z.unknown())
 						.optional()

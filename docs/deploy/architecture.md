@@ -118,13 +118,13 @@ sequenceDiagram
 
 Each cookie's `Max-Age` is dynamically derived from the actual token lifetime rather than using a static value:
 
-| Cookie | TTL Source | Config Fallback | Default |
+| Cookie | TTL Source | Configured Upper Bound (`min()`) | Default |
 |---|---|---|---|
 | `nocr_token` | JWT `exp` claim (remaining seconds) | `PROXY_TOKEN_COOKIE_TTL` | 86400 (24h) |
 | `nocr_refresh` | IdP's `refresh_expires_in` response field | `PROXY_REFRESH_COOKIE_TTL` | 604800 (7d) |
 | `nocr_sess` | Always uses config value | `PROXY_SESSION_TTL` | 1800 (30m) |
 
-This alignment prevents a common mismatch where the cookie outlives the token it contains — which would cause the gateway to repeatedly send expired tokens to the IdP on every request until the cookie naturally expires.
+`PROXY_TOKEN_COOKIE_TTL` and `PROXY_REFRESH_COOKIE_TTL` act as strict upper-bound caps (`min(claimRemaining, configuredMax)`, Issue `#33`), preventing long-lived JWT or IdP claims from overriding an operator-configured cookie lifetime ceiling. Non-finite or `<= 0` claim values fall back safely or clear expired tokens immediately.
 
 > [!TIP]
 > If your Identity Provider does not return `refresh_expires_in` in its token response (e.g. Auth0, some Okta configurations), set `PROXY_REFRESH_COOKIE_TTL` to match your IdP's refresh token lifetime. Keycloak returns this field automatically.
@@ -171,7 +171,6 @@ sequenceDiagram
 ```
 
 All concurrent requests for the same refresh token share a single IdP round-trip. The in-flight map is keyed by the decrypted refresh token and automatically cleaned up after resolution or rejection.
->>>>>>> 8e23f37 (fix(auth): align cookie TTLs with token lifetimes)
 
 ---
 
@@ -226,12 +225,15 @@ graph TD
     EnvCheck -- "PROXY_SESSION_SECRET / JWT_SECRET set" --> AdoptEnv["Adopt Env Key"]
     EnvCheck -- Not set --> SecretCheck{"2. Check Kubernetes Secret (nogoo9-session-key)"}
     SecretCheck -- "Secret exists / RBAC writable" --> AdoptSecret["Adopt Secret Key / Create if missing"]
-    SecretCheck -- "403 Forbidden (restricted RBAC)" --> PeerCheck{"3. Peer Discovery (Oldest pod HTTP /internal/session-key)"}
-    PeerCheck -- "Successfully queried peer pod" --> AdoptPeer["Adopt Sibling Key"]
+    SecretCheck -- "403 Forbidden (restricted RBAC)" --> PeerCheck{"3. Peer Discovery (Pod-internal INTERNAL_PORT:3001 /internal/session-key)"}
+    PeerCheck -- "Successfully queried sibling controller pod" --> AdoptPeer["Adopt Sibling Key"]
     PeerCheck -- "No peers / Connection timeout" --> InMemory["4. In-Memory Random Key (Single-replica fallback)"]
 ```
 
-### Eager Blocking Healthchecks
+### Eager Blocking Healthchecks & Internal Listener Isolation
+
+For zero-secrets-RBAC peer discovery, `/internal/session-key` is bound on a dedicated pod-internal Fastify listener (`INTERNAL_PORT`, default `3001`, excluded from Services and Ingress) rather than the public traffic port (`PORT`). It is enabled only when step 1/step 2 (`env`/`Secret`) do not resolve a key, rejects any forwarded/proxy headers (`403`), requires `timingSafeEqual` matching of `X-Nogoo9-Internal` against the namespace, excludes spawned workspace pods from both peer discovery and caller allowlists, and verifies the caller's socket IP belongs to an active sibling controller pod (`15s` cache / `2s` miss refresh).
+
 Until `resolveSessionSecret` resolves a key, the `/healthz` and `/mcp/healthz` endpoints respond with a **`503 Service Unavailable`** status:
 
 1. Under Kubernetes, a booting pod remains in the "Unhealthy" ingress pool.
