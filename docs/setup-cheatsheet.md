@@ -12,8 +12,8 @@ Run the server immediately in **unsecured, cluster-wide development mode** using
 # Option A: Run directly over stdio (For Cursor, Claude Desktop, Cline, Roo Code)
 npx @nogoo9/no-crd --transport stdio --mode cluster
 
-# Option B: Run as a local HTTP server on port 3000 (with UI enabled)
-npx @nogoo9/no-crd --transport http --port 3000
+# Option B: Run as a local HTTP server on port 3000 (add `--runtime node` if Bun is not installed or for WebSocket workspaces)
+npx @nogoo9/no-crd --transport http --port 3000 --runtime node
 ```
 
 ---
@@ -39,11 +39,14 @@ metadata:
   namespace: nogoo9
 rules:
   - apiGroups: [""]
-    resources: ["pods"]
+    resources: ["pods", "pods/status"]
     verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
@@ -80,11 +83,14 @@ metadata:
   name: nogoo-mcp-cluster-role
 rules:
   - apiGroups: [""]
-    resources: ["pods"]
+    resources: ["pods", "pods/status"]
     verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list"]
@@ -202,12 +208,13 @@ To secure the gateway using a remote OIDC provider (e.g. Keycloak, Okta, Auth0) 
 
 ::: code-group
 
-```bash [Scenario 1: Keycloak / OIDC Provider]
+```bash [Scenario 1: Keycloak / OIDC Provider (Split-Network)]
 # Enable Auth & OIDC Discovery
 AUTH_ENABLED="true"
-OAUTH_DISCOVERY_URL="http://keycloak:8080/realms/nogoo9/.well-known/openid-configuration"
-JWKS_URI="http://keycloak:8080/realms/nogoo9/protocol/openid-connect/certs"
-AUTH_ISSUER="http://localhost:8080/realms/nogoo9" # Public Issuer URL
+OAUTH_DISCOVERY_URL="http://localhost:8080/auth/realms/nogoo9/.well-known/openid-configuration" # Browser-reachable
+OAUTH_SERVER_DISCOVERY_URL="http://keycloak:8080/auth/realms/nogoo9/.well-known/openid-configuration" # Pod-internal
+JWKS_URI="http://keycloak:8080/auth/realms/nogoo9/protocol/openid-connect/certs"
+AUTH_ISSUER="http://localhost:8080/auth/realms/nogoo9" # Matches token `iss` claim
 
 # Client Credentials for authorization redirect & token refresh
 OAUTH_CLIENT_ID="nogoo9-mcp"
@@ -230,8 +237,9 @@ AUTH_REQUIRED_ADMIN_SCOPE="nogoo9:admin"
 ```
 
 ```bash [Scenario 2: Symmetric Shared Secret (HMAC-SHA256)]
-# Enable Auth
+# Enable Auth (startup requires OAUTH_DISCOVERY_URL or OAUTH_AUTHORIZATION_URL when AUTH_ENABLED=true)
 AUTH_ENABLED="true"
+OAUTH_AUTHORIZATION_URL="https://my-issuer.internal/oauth2/authorize"
 
 # Expected claims validation
 AUTH_ISSUER="https://my-issuer.internal"
@@ -245,8 +253,9 @@ PROXY_SESSION_SECRET="another-secure-random-32-byte-hexadecimal-string"
 ```
 
 ```bash [Scenario 3: Asymmetric Public Key (RSA/ECDSA PEM)]
-# Enable Auth
+# Enable Auth (startup requires OAUTH_DISCOVERY_URL or OAUTH_AUTHORIZATION_URL when AUTH_ENABLED=true)
 AUTH_ENABLED="true"
+OAUTH_AUTHORIZATION_URL="https://auth.mycompany.com/oauth2/authorize"
 
 # Expected claims validation
 AUTH_ISSUER="https://auth.mycompany.com"
@@ -279,8 +288,9 @@ PROXY_SESSION_SECRET="legacy-oauth-cookie-crypt-secret-key-32-bytes"
 ```
 
 ```bash [Scenario 5: Token Introspection (RFC 7662)]
-# Enable Auth
+# Enable Auth (startup requires OAUTH_DISCOVERY_URL or OAUTH_AUTHORIZATION_URL when AUTH_ENABLED=true)
 AUTH_ENABLED="true"
+OAUTH_DISCOVERY_URL="https://keycloak.example.com/realms/nogoo9/.well-known/openid-configuration"
 
 # Endpoint for active introspection
 INTROSPECTION_ENDPOINT="https://keycloak.example.com/realms/nogoo9/protocol/openid-connect/token/introspect"

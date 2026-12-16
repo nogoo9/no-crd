@@ -80,6 +80,8 @@ const JWKS_FORCE_REFRESH_COOLDOWN = 10_000; // 10 seconds
 
 /**
  * Clears the in-memory JWKS cache (for unit tests).
+ *
+ * @internal
  */
 export function _resetJwksCacheForTesting(): void {
 	jwksCache = [];

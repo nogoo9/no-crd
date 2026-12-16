@@ -22,12 +22,23 @@ graph TD
 
 ```
 nogoo9/
-├── src/                 # MCP server for pod lifecycle tools (cross-runtime)
-│   ├── server/          # Fastify HTTP server, SSE manager, OIDC singleflight & proxies
-│   ├── mcp/             # MCP tool implementations & schema definitions
+├── src/
+│   ├── index.ts         # Programmatic TypeScript SDK barrel
+│   ├── server-entry.ts  # Server entrypoint (HTTP, STDIO, both)
+│   ├── cli.ts           # Schema-driven CLI wrapper (nocrd9)
+│   ├── auth/            # Cookie formatting & JWT/K8s-label identity parser
+│   ├── config/          # Schema-driven config & ANNOTATION_KEYS
+│   ├── k8s/             # K8s client, RBAC, session keys, pods, local templates
+│   ├── server/          # Public HTTP/WS server, INTERNAL_PORT app, proxy kernel, auth, routes
+│   ├── mcp/             # MCP tool implementations & Zod schemas
+│   ├── ui/              # Embedded React dashboard UI (components & hooks)
+│   ├── test-utils/      # Behavioral FakeK8s, FakeOidc, & McpTestHarness fixtures
 │   └── polyfill.ts      # Global environment polyfills for Deno/Node compatibility
-├── infra/
-│   └── k3d/             # Local k3d cluster setup + manifests
+├── templates/           # Built-in pod template YAML files
+├── themes/              # Built-in CSS themes
+├── scripts/             # Build, E2E, k3d, and docs sync scripts
+├── docs/                # VitePress documentation site & ADRs
+├── infra/k3d/           # Local k3d cluster setup + manifests
 ├── .agents/             # AI agent rules & workflows
 ├── .moon/               # Moon workspace + toolchain config
 ├── .github/             # CI workflows
@@ -39,11 +50,11 @@ nogoo9/
 
 - **Toolchain:** Supports **Bun**, **Deno**, and **Node.js** runtimes. Pinned via `.prototools` and `.moon/toolchain.yml`.
 - **Path Alias Invariant:** Never use relative parent paths (`../`) in `src/` modules. Always use the project path alias (`~/`) (e.g. `import { foo } from "~/server/helpers.js"`).
-- **Linting & Formatting:** Strictly adhere to **Biome** and import checks. Run `bun run format` (Biome lint + auto-fix) and `bun run lint` (`scripts/check-imports.ts`). Do NOT use ESLint or Prettier.
+- **Linting & Formatting:** Strictly adhere to **Biome** and import checks. Run `bun run format` (Biome check + auto-fix) and `bun run lint` (`biome check . && bun run scripts/check-imports.ts`). Do NOT use ESLint or Prettier.
 - **Testing (Mandatory):**
-  - **TDD:** Write unit tests before implementing features or fixes.
-  - **Unit Tests:** Located in `src/**/*.test.ts`.
-  - **Run all tests:** `bun run test` or `moon run mcp:test`.
+  - **TDD & Behavioral Fixtures:** Write behavioral tests using `src/test-utils/` (`FakeK8s`, `FakeOidc`, `McpTestHarness`).
+  - **Unit Tests:** Located in `src/**/*.test.ts` (plus `scripts/update-docs.test.ts`).
+  - **Run tests:** `bun run test`, `moon run mcp:test`, `bun run test:e2e-ui`, and `bun run test:e2e-ws` (Node.js real WebSocket E2E).
 - **Error Handling:** Use clear descriptive messages. MCP tools must return structured error responses.
 
 ## Key Development Commands
@@ -52,30 +63,39 @@ nogoo9/
 |---|---|
 | `bun install` | Install all dependencies |
 | `bun run typecheck` | TypeScript project check |
-| `bun run lint` | Import boundary & path alias check (`scripts/check-imports.ts`) |
-| `bun run format` | Biome lint + auto-fix |
+| `bun run lint` | Biome check + import boundary invariant (`biome check . && bun run scripts/check-imports.ts`) |
+| `bun run build` | Build JS bundles and self-contained Web UI (`dist/`) |
+| `bun run update:permissions` | Sync auto-generated docs tables & VitePress ADR sidebar |
+| `bun run docs:dev` / `docs:build` | Run local VitePress docs server / static docs build |
+| `bun run format` | Biome check + auto-fix |
 | `bun run dev:bun` | Start MCP server from source using Bun |
 | `bun run dev:deno` | Start MCP server from source using Deno |
 | `bun run dev:node` | Start MCP server from source using Node.js |
 | `bun run run:bun` | Run built MCP server bundle using Bun |
 | `bun run run:deno` | Run built MCP server bundle using Deno |
 | `bun run run:node` | Run built MCP server bundle using Node.js |
-| `bun run test` | Run all unit tests |
-| `moon run mcp:test` | Run all unit tests via Moon |
+| `bun run test` | Run unit tests |
+| `moon run mcp:test` | Run unit tests (`src/` + `scripts/update-docs.test.ts`) via Moon |
+| `bun run test:e2e-ui` / `test:e2e-ws` | Run UI E2E and Node.js real WebSocket E2E suites |
 | `moon run mcp:build` | Build MCP package (Node target) |
 | `moon run mcp:deploy-wsl` | Rebuild, push, and deploy MCP to k3d cluster (localhost registry) |
 | `moon run mcp:deploy` | Rebuild, push, and deploy MCP to k3d cluster |
 
 ## Key Files & Directories
 
-- `src/index.ts`: MCP server entry point — transport selection (HTTP/STDIO) and signal handling.
-- `src/server/index.ts`: HTTP server setup with CORS, Fastify routes, runtime detection, and SSE stream management.
-- `src/server/sse.ts`: `McpSessionManager` class for stateful SSE connection tracking and keep-alive pings.
-- `src/server/auth-singleflight.ts`: OIDC token refresh deduplication wrapper preventing refresh token rotation race conditions.
-- `src/server/routes/`: Route handlers for HTTP proxy, proxy authentication, and documentation serving.
-- `src/polyfill.ts`: Sets up global variables (`global`, `Buffer`) to ensure seamless execution in Deno.
-- `deno.json`: Deno configuration map for Node compatibility imports.
-- `src/mcp/`: MCP tool implementations (pods, spawner, templates, auth, config).
+- `src/server-entry.ts`: Server entry point — config validation, LogTape init, transport selection (`http`/`stdio`/`both`), and signal handling.
+- `src/index.ts`: Programmatic TypeScript SDK barrel (`createMcpServer`, `initK8sContext`, `startHttpServer`, `handleWebRequest`, `PodSpecSchema`, etc.).
+- `src/cli.ts`: Schema-driven CLI wrapper (`nocrd9`).
+- `src/server/index.ts`: Public Fastify HTTP server (`PORT`), dedicated pod-internal `INTERNAL_PORT` peer-discovery app, CORS, `TRUST_PROXY`, rate limiting, and MCP session manager.
+- `src/server/sse.ts`: `McpSessionManager` class for `ownerSub`-bound stateful MCP session tracking.
+- `src/server/proxy-common.ts` & `src/server/ws-proxy.ts`: Shared HTTP/WebSocket workspace proxy policy & header/cookie scrubbing kernel.
+- `src/server/auth-singleflight.ts`: OIDC token refresh deduplication wrapper (SHA-256 keyed + 5s grace cache).
+- `src/server/routes/`: Route handlers for MCP/logout/refresh/permissions, HTTP proxy, `/_auth/*` workspace auth, themes, and docs serving.
+- `src/auth/` & `src/config/`: Cookie/JWT parsing utilities, K8s-label `sub` validation, schema-driven config, and `ANNOTATION_KEYS`.
+- `src/k8s/`: Cross-runtime K8s client (`BunDenoHttpLibrary`), RBAC SSAR cache, session key cascade, pods, and local templates.
+- `src/polyfill.ts` & `deno.json`: Cross-runtime polyfills and Deno Node compatibility mappings.
+- `src/mcp/`: MCP tool implementations (`namespace.ts`, `pods/`, `spawner/`, `templates/`, `server.ts`, `shared.ts`).
+- `src/ui/` & `src/test-utils/`: React dashboard (`components/`, `hooks/`) and behavioral test harnesses (`FakeK8s`, `FakeOidc`, `McpTestHarness`).
 - `infra/k3d/`: Local cluster config, bootstrap script, k8s manifests.
 - `.moon/workspace.yml`: Moon workspace project discovery.
 - `.moon/toolchain.yml`: Pinned Bun + Node + Deno versions.

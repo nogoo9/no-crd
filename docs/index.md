@@ -24,7 +24,7 @@ features:
   - title: "Cross-Runtime"
     details: "Runs seamlessly across Bun, Deno, and Node.js with built-in runtime detection and polyfills."
   - title: "Secure Routing Proxy"
-    details: "Proxy HTTP traffic natively to container IPs with secure token isolation, CORS policies, and customizable rate limiting."
+    details: "Proxy HTTP and WebSocket traffic natively to container IPs with token/cookie isolation, header scrubbing, CORS policies, and rate limiting."
   - title: "Lifecycle & Hooks"
     details: "Automate workspace init (e.g., git cloning) and graceful termination (e.g., S3 syncing) using native pod spawner rules."
   - title: "Embedded Dashboard"

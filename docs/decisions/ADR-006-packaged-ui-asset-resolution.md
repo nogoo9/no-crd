@@ -16,11 +16,11 @@ Additionally:
 
 During a recent modularization refactor, `DIST_DIR` in `src/server/index.ts` was changed to resolve to `join(__dirname, "..")` when running from compiled JS (`.js` files). Because compiled files live in the flat `dist/` directory, this pointed to the parent of `dist` (e.g. the package root), causing the server to look for `[root]/ui/index.html` (which does not exist) rather than `dist/ui/index.html`. This broke the Web UI in compiled/packaged runs and in Docker, serving the fallback string `"UI not built. Run: bun run build"`.
 
-Additionally, the helper `resolveBuiltinDir` in `src/config.ts` was unable to resolve built-in directories (like `themes/` or `templates/`) when running from flattened layouts like Docker because it only checked parent directories (`join(__dirname, "..")`).
+Additionally, the helper `resolveBuiltinDir` (originally in `src/config.ts`, later relocated to `src/config/helpers.ts` per ADR-007) was unable to resolve built-in directories (like `themes/` or `templates/`) when running from flattened layouts like Docker because it only checked parent directories (`join(__dirname, "..")`).
 
 ## Decision
-1. **Unify `DIST_DIR` Resolution**: Update `DIST_DIR` in `src/server/index.ts` to resolve to `__dirname` when running from `.js` files. In standard compiled runs, this resolves to `dist/` (where `ui` and `docs` reside). In Docker container runs (with `/app/server-entry.js`), it resolves to `/app/` (where `ui` and `docs` reside).
-2. **Harden `resolveBuiltinDir`**: Modify `resolveBuiltinDir` in `src/config.ts` to check `join(__dirname, dirName)` first before traversing up the directory tree. This enables the correct resolution of built-in assets in flattened container structures.
+1. **Unify `DIST_DIR` Resolution**: Update `DIST_DIR` in `src/server/index.ts` to resolve to `__dirname` when running from `.js` files (and `dirname(process.execPath)` when running from a compiled Bun executable under `/$bunfs/root`). In standard compiled runs, this resolves to `dist/` (where `ui` and `docs` reside). In Docker container runs (with `/app/server-entry.js`), it resolves to `/app/` (where `ui` and `docs` reside).
+2. **Harden `resolveBuiltinDir`**: Modify `resolveBuiltinDir` in `src/config/helpers.ts` to check `join(__dirname, dirName)` first before traversing up the directory tree. This enables the correct resolution of built-in assets in flattened container structures.
 3. **Automate Package Bundling**: Add the `"prepublishOnly": "bun run build"` script hook in `package.json` to guarantee the UI and backend are built together and never published in a stale or incomplete state.
 
 ## Alternatives Considered

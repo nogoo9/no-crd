@@ -35,31 +35,31 @@ http://<mcp-gateway-host>/route/<workspace-id>/<subpath>
 ```
 
 ### 1. Request Interception & Authentication Guard
-The proxy flow is managed by `proxyPreHandler` in [auth.ts](file:///home/eterna2/github/nogoo9-no-crd/src/server/auth.ts#L464) and registered in [proxy.ts](file:///home/eterna2/github/nogoo9-no-crd/src/server/routes/proxy.ts#L396).
+The proxy flow is unified across HTTP, WebSocket, and `/_auth/*` via `authorizeAndResolveWorkspaceProxy()` and `buildSanitizedUpstreamHeaders()` in [`src/server/proxy-common.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/proxy-common.ts), invoked by `proxyPreHandler` in [`src/server/auth.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/auth.ts) and registered in [`src/server/routes/proxy.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/routes/proxy.ts).
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User as Browser / Client
-    participant Proxy as Proxy Gateway
+    participant Proxy as Proxy Gateway (proxyPreHandler)
     participant K8s as Kubernetes API
     participant Pod as Workspace Pod
 
     User->>Proxy: GET /route/workspace-abc/index.html
-    Proxy->>K8s: Query Pod with labels Type=workspace, ID=workspace-abc
+    Proxy->>Proxy: Validate workspaceId, subpath traversal, & auth/cookies
+    alt Unauthenticated or Unauthorized (when AUTH_ENABLED=true)
+        Proxy-->>User: 401 Redirect to /?redirect_uri=... or 403 Forbidden
+    end
+    Proxy->>K8s: Query Pods with labels Type=workspace, ID=workspace-abc
     alt Pod not found
         Proxy-->>User: 404 Not Found
     else Pod found (Phase != Running or PodIP missing)
         Proxy-->>User: 503 Service Unavailable (Waiting to boot)
     end
-    Proxy->>Proxy: Verify User JWT/Cookies against Pod Owner (nogoo9/user-sub)
-    alt Owner mismatch or token invalid
-        Proxy-->>User: 403 Forbidden
-    else Verification successful
-        Proxy->>Pod: Forward request to Pod IP (port 3000)
-        Pod-->>Proxy: Return response stream
-        Proxy->>User: Pipe response (set nocr_token cookie)
-    end
+    Proxy->>Proxy: Enforce API visibility/method ACLs & scrub inbound headers/nocr_* cookies
+    Proxy->>Pod: Forward request to active Pod IP
+    Pod-->>Proxy: Return response stream
+    Proxy->>User: Pipe response (strip upstream nocr_* Set-Cookie & appendSetCookie)
 ```
 
 ### 2. Token Bootstrap & Path-Scoped Cookies
@@ -70,13 +70,14 @@ Because standard web elements (like `<a>` links or `<iframe>` tags) cannot send 
    ```http
    Set-Cookie: nocr_token=<JWT_TOKEN>; Path=/route/<workspace-id>/; SameSite=Lax; HttpOnly; Max-Age=<ttl>
    ```
-   The `Max-Age` is derived from the JWT `exp` claim (remaining seconds), falling back to the `PROXY_TOKEN_COOKIE_TTL` config (default 86400s).
+   The `Max-Age` is clamped via `min(remainingSeconds, PROXY_TOKEN_COOKIE_TTL)` (default ceiling `86400`s, omitting/clearing expired tokens).
 3. **Path-Scoped Exclusivity**: Because the cookie's path is strictly limited to `/route/<workspace-id>/`, other workspaces cannot see or retrieve this token, preventing cross-workspace token leaks.
-4. **Header Injections**: For all requests flowing through to the upstream pod, the proxy extracts user details from the active credentials and injects these headers into the request:
-   - `x-user-sub`: The OIDC subject of the owner.
+4. **Header Scrubbing & Injections**: Inbound `host`, `x-user-sub`, `x-forwarded-user`, `x-user-roles`, `x-forwarded-email`, `x-workspace-jwt`, `authorization` (when session-only), and gateway `nocr_*` cookies are scrubbed unconditionally (`buildSanitizedUpstreamHeaders`), and for non-`no-auth` workspaces the gateway injects verified headers:
+   - `x-user-sub` & `x-forwarded-user`: The verified K8s-label-safe OIDC subject.
    - `x-user-roles`: Comma-separated list of the user's OIDC roles.
-   - `x-workspace-jwt`: The raw JWT token (if `AUTH_INJECT_WORKSPACE_JWT` is `true`).
-   - `authorization`: Rewritten as `Bearer <JWT_TOKEN>`.
+   - `x-forwarded-email`: Caller's email claim (when present).
+   - `x-workspace-jwt`: The raw JWT token (if `AUTH_INJECT_WORKSPACE_JWT` is `true` and a raw token is present).
+   - `authorization`: Rewritten as `Bearer <JWT_TOKEN>` (when a raw token is present).
 
 > [!WARNING]
 > **WebSocket Limitations under Bun**:
@@ -86,7 +87,7 @@ Because standard web elements (like `<a>` links or `<iframe>` tags) cannot send 
 
 ## 🔒 Backend for Frontend (BFF) & Auth Flows
 
-The built-in visual React Dashboard in [app.tsx](file:///home/eterna2/github/nogoo9-no-crd/src/ui/app.tsx) handles user logins and active token maintenance.
+The built-in React Dashboard in [`src/ui/app.tsx`](https://github.com/nogoo9/no-crd/blob/main/src/ui/app.tsx) and [`src/ui/hooks/useOidcAuth.ts`](https://github.com/nogoo9/no-crd/blob/main/src/ui/hooks/useOidcAuth.ts) handles user logins and active token maintenance.
 
 ### Authentication Handshake
 
@@ -94,25 +95,26 @@ The built-in visual React Dashboard in [app.tsx](file:///home/eterna2/github/nog
 sequenceDiagram
     autonumber
     actor User as Developer / Agent
-    participant UI as React Dashboard (app.tsx)
-    participant BFF as Gateway Backend (auth.ts)
+    participant UI as React Dashboard (useOidcAuth)
     participant IdP as Identity Provider (e.g. Keycloak)
+    participant BFF as Gateway Backend (mcp.ts / auth.ts)
 
     User->>UI: Click Login
-    UI->>IdP: Authorization request (PKCE flow redirect)
-    IdP-->>UI: Callback with Auth Code (?code=...)
-    UI->>BFF: POST /api/auth/token { code, verifier }
-    BFF->>IdP: Exchange Auth Code for Access & Refresh Tokens
-    IdP-->>BFF: Access Token + Refresh Token
-    BFF->>BFF: Encrypt Refresh Token (AES-256-GCM)
-    BFF-->>UI: Return Access Token + Set-Cookie: nocr_refresh (HttpOnly) & nocr_sess (HMAC-signed)
-    UI->>UI: Store Access Token in-memory
+    UI->>IdP: Authorization request (PKCE flow + OAuth state)
+    IdP-->>UI: Callback with Auth Code (?code=...&state=...)
+    UI->>IdP: POST tokenEndpoint { code, code_verifier }
+    IdP-->>UI: Access Token + Refresh Token
+    UI->>UI: Store Access Token in localStorage ("nocr_token")
+    UI->>BFF: POST /auth/set-refresh { refresh_token, refresh_expires_in } (Bearer)
+    BFF-->>UI: Set-Cookie: nocr_refresh (AES-256-GCM HttpOnly)
+    UI->>BFF: GET /permissions (mintGatewaySession)
+    BFF-->>UI: Set-Cookie: nocr_sess (HMAC-signed HttpOnly)
 ```
 
 ### Token Maintenance & Proactive Silent Refresh
-1. **In-Memory JWT**: The OIDC Access Token (`access_token`) is stored strictly in client-side Javascript.
-2. **Encrypted Refresh Cookie (`nocr_refresh`)**: The OIDC Refresh Token is encrypted via **AES-256-GCM** using a key derived from the gateway's session secret (preventing client-side JS access) and saved as a secure, HttpOnly cookie.
-3. **Transparent Gateway Refresh**: If a workspace request arrives with an expired access token or without one, the gateway's auth hook in [auth.ts](file:///home/eterna2/github/nogoo9-no-crd/src/server/auth.ts#L244) detects the `nocr_refresh` cookie. It decrypts it, exchanges it with the Identity Provider (IdP) for a fresh access token, and transparently updates the cookies (`nocr_sess` and `nocr_refresh`) without interrupting the user session.
+1. **Browser Access Token (`localStorage`)**: The short-lived OIDC Access Token (`access_token || id_token`) is kept in `localStorage` (`"nocr_token"`), synced when rotated tokens return on `x-refreshed-token`, and removed on `POST /logout`.
+2. **Encrypted Refresh Cookie (`nocr_refresh`)**: Sent once via `POST /auth/set-refresh` and stored encrypted via **AES-256-GCM** using a key derived from the gateway's session secret (never touching JavaScript storage), scoped to `Path=${basePrefix}/`.
+3. **Transparent Gateway Refresh**: If a request arrives with an expired access token (or on `auth-require-token="true"` workspaces with a session-only cookie), the gateway's auth hook in [`src/server/auth.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/auth.ts) (and `ws-proxy.ts` for WebSockets) decrypts `nocr_refresh`, exchanges it via `OAUTH_SERVER_TOKEN_URL` with the IdP, and updates `nocr_sess`, `nocr_refresh`, and `nocr_token` via `appendSetCookie()`.
 
 ### Cookie TTL Alignment
 
@@ -131,10 +133,10 @@ Each cookie's `Max-Age` is dynamically derived from the actual token lifetime ra
 
 ### Stale Cookie Cleanup
 
-When the gateway attempts a transparent refresh and the IdP **rejects** the refresh token (e.g. `invalid_grant` due to token expiration or revocation), the gateway immediately clears the stale `nocr_refresh` cookie:
+When the gateway attempts a transparent refresh and the IdP **definitively rejects** the refresh token (HTTP `400`/`401` or `invalid_grant`/`invalid_token`), the gateway clears the stale `nocr_refresh` cookie (`Path=${basePrefix}/`, `AUTH_COOKIE_SECURE`-aware); transient `5xx`/network errors preserve the cookie so temporary IdP outages do not evict sessions:
 
 ```http
-Set-Cookie: nocr_refresh=; Path=/; SameSite=Lax; HttpOnly; Max-Age=0
+Set-Cookie: nocr_refresh=; Path=<basePrefix>/; SameSite=Lax; HttpOnly; Max-Age=0
 ```
 
 Without this cleanup, every subsequent request would make a futile round-trip to the IdP that's guaranteed to fail, adding unnecessary latency and IdP load. After clearing, the user is redirected to re-authenticate via the normal SSO flow.
@@ -145,7 +147,7 @@ The gateway fully supports **refresh token rotation** — where the IdP issues a
 
 The challenge with rotation is **concurrent requests**: if multiple browser requests arrive simultaneously with the same expired access token, they would all try to use the same refresh token. With strict rotation, only the first succeeds — the rest would find the token already revoked.
 
-To prevent this, the gateway implements a **singleflight pattern** in [auth.ts](file:///home/eterna2/github/nogoo9-no-crd/src/server/auth.ts#L118):
+To prevent this, the gateway implements a **singleflight pattern** in [`src/server/auth-singleflight.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/auth-singleflight.ts), invoked by `performTokenRefresh` in [`src/server/auth.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/auth.ts):
 
 ```mermaid
 sequenceDiagram
@@ -170,13 +172,13 @@ sequenceDiagram
     Note over GW: Cleanup in-flight entry
 ```
 
-All concurrent requests for the same refresh token share a single IdP round-trip. The in-flight map is keyed by the decrypted refresh token and automatically cleaned up after resolution or rejection.
+All concurrent requests sharing the same **SHA-256 hex digest** of the decrypted refresh token coalesce onto a single IdP round-trip (`RECENT_REFRESH_GRACE_MS = 5000 ms` post-settlement grace cache prevents slightly staggered parallel requests from burning rotated single-use refresh tokens), while `validateTokenAudience()` runs per caller outside the shared promise.
 
 ---
 
 ## ☸️ Template-to-Pod Transformation Engine
 
-When a user calls `spawn_workspace` (implemented in [spawner.ts](file:///home/eterna2/github/nogoo9-no-crd/src/mcp/spawner.ts#L938)), the spawner executes a multi-phase compilation flow to construct the final Kubernetes `Pod` manifest:
+When a user calls `spawn_workspace` (implemented in [`src/mcp/spawner/handlers/index.ts`](https://github.com/nogoo9/no-crd/blob/main/src/mcp/spawner/handlers/index.ts)), the spawner executes a multi-phase compilation flow to construct the final Kubernetes `Pod` manifest:
 
 ```mermaid
 graph TD
@@ -190,7 +192,7 @@ graph TD
 ```
 
 ### Spawner Annotation Mutations
-During step 3, the engine in [annotations.ts](file:///home/eterna2/github/nogoo9-no-crd/src/k8s/annotations.ts#L13) reads specific template annotations to morph the pod specification:
+During step 3, the engine in [`src/k8s/annotations.ts`](https://github.com/nogoo9/no-crd/blob/main/src/k8s/annotations.ts) reads specific template annotations to morph the pod specification:
 
 * **Init Container Injection (`nogoo9/init-image` & `nogoo9/init-command`)**:
   Appends a dynamic container named `spawner-init` to `initContainers`. If `nogoo9/init-share-volumes` is not explicitly set to `"false"`, it inherits all volume mounts of the primary container, letting you run git clones or asset downloads before the main app boots.
@@ -217,7 +219,7 @@ During step 3, the engine in [annotations.ts](file:///home/eterna2/github/nogoo9
 All session cookies (`nocr_sess` and `nocr_refresh`) are signed/encrypted via HMAC-SHA256 and AES-256-GCM. To support horizontal pod scaling (multi-replica gateway setups) without requiring database backends, replicas dynamically negotiate and share a unified session key on boot.
 
 ### The 4-Step Resolution Cascade
-The resolution flow resides in `resolveSessionSecret` inside [session.ts](file:///home/eterna2/github/nogoo9-no-crd/src/k8s/session.ts#L46):
+The resolution flow resides in `resolveSessionSecret` inside [`src/k8s/session.ts`](https://github.com/nogoo9/no-crd/blob/main/src/k8s/session.ts):
 
 ```mermaid
 graph TD
@@ -250,7 +252,7 @@ If workspaces fail to route or compile, use this checklist to narrow down the ro
 ### 1. Ingress and Cookie Routing Loop
 If OIDC redirects loop infinitely, ensure that:
 - `BASE_URL` matches your ingress routing prefix.
-- The browser cookie path rules align. Cookies like `nocr_token` are path-scoped. If the gateway is running behind a proxy subpath (e.g. `/gateway/no-crd`), the cookie path prefix is adjusted accordingly to prevent the browser from omitting the token on subsequent resource calls (see [ADR-011](file:///home/eterna2/github/nogoo9-no-crd/docs/decisions/ADR-011-ui-base-url-and-cookie-path-consistency.md)).
+- The browser cookie path rules align. Cookies like `nocr_token` are path-scoped. If the gateway is running behind a proxy subpath (e.g. `/gateway/no-crd`), the cookie path prefix is adjusted accordingly to prevent the browser from omitting the token on subsequent resource calls (see [ADR-011](../decisions/ADR-011-ui-base-url-and-cookie-path-consistency.md)).
 
 ### 2. Session Secret Adoption Failure
 Check pod logs for:

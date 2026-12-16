@@ -11,7 +11,12 @@ Accepted
 ## Context
 
 <!-- 
-prompt: A sleek, modern software architecture diagram explaining Workspace App Authorization in a Kubernetes cluster. It illustrates: 1. User browser making a request to the gateway, 2. The gateway, labeled as the 'no-crd Backend Service / Gateway', acting as a Backend-for-Frontend (BFF) proxy and verifying cookies (nocr_sess, nocr_token, nocr_refresh), 3. 'no-crd Backend Service / Gateway' doing silent server-side token refresh with Keycloak/OIDC provider, 4. 'no-crd Backend Service / Gateway' injecting headers (X-User-Sub, Authorization) to the workspace container, 5. Frontend Single Page Apps (SPA) fetching token from path-scoped /_auth/token API. Design with dark mode aesthetics, clean gradients, sans-serif typography, and clear boxes.
+16:9 dark-mode software architecture diagram titled "Workspace App Authorization in Kubernetes Cluster" illustrating:
+1. User Browser / Client sending HTTPS/WS requests with cookies (nocr_sess, nocr_token, nocr_refresh) to no-crd Gateway (Stateless BFF Proxy) inside Kubernetes Cluster.
+2. Gateway setting path-scoped HttpOnly cookies back to User Browser / Client.
+3. Singleflight OIDC Refresh (SHA-256 Coalescing) exchanging nocr_refresh with OIDC Identity Provider (Keycloak) for new JWT + rotated cookie (no server-side session store).
+4. Header & Cookie Scrubbing (strips spoofed headers & nocr_*) forwarding X-User-Sub, X-Forwarded-User, X-User-Roles, and Authorization to Workspace App Pod / Container (HTTP & WebSocket Backend).
+5. Frontend SPA (Browser Tab) calling path-scoped Token API (GET ./_auth/token, POST ./_auth/refresh, /authorize).
 -->
 ![Workspace Auth Architecture](/workspace_auth_architecture.png)
 
@@ -67,11 +72,11 @@ On `no-auth` workspaces, none of these identity or credential headers are ever i
 *This enables server-side applications in the pod to instantly know the user context and use the JWT for outbound API calls.*
 
 #### B. Token & Redirect APIs (Frontend SPA/Tab)
-When `token-api` is active, the gateway exposes three endpoints relative to the workspace path:
-*   `GET /route/:workspaceId/_auth/token`: Returns the active JWT as JSON `{"token": "<JWT>"}`. Since it is path-scoped, the browser automatically attaches the `nocr_token` cookie to authenticate the fetch.
-*   `GET /route/:workspaceId/_auth/authorize?redirect_uri=...`: Redirects the user's browser back to `redirect_uri` with the JWT in the hash fragment (e.g. `redirect_uri#token=<JWT>`), mirroring standard OAuth2 Implicit Grant behavior.
-    *   *Security*: The Gateway validates that `redirect_uri` is same-origin with the host to prevent open-redirect vulnerabilities.
-*   `POST /route/:workspaceId/_auth/refresh`: Performs a background token refresh using the encrypted `nocr_refresh` cookie. Returns `{"token": "<new JWT>"}` on success or `401` if the refresh token is expired/revoked. This allows SPAs to explicitly trigger a refresh without a page redirect.
+When `token-api` is active, the gateway exposes three endpoints relative to the workspace path (enforcing `private` owner-only visibility regardless of `nogoo9/api.*.visibility` annotations, except `no-auth` `/_auth/refresh`):
+*   `GET /route/:workspaceId/_auth/token`: Returns `{"token": "<JWT>" | null, "session": { sub, roles, scopes, iat?, exp? } | null}`. Since it is path-scoped, the browser automatically attaches `nocr_token`/`nocr_sess`.
+*   `GET /route/:workspaceId/_auth/authorize?redirect_uri=...`: Redirects the user's browser back to `redirect_uri` with the JWT in the hash fragment or query parameter (`response_mode=fragment|query`, returning `401` if no raw `token` is available).
+    *   *Security*: Validates that `redirect_uri` is free of control characters/backslashes, same-origin with the gateway, and scoped strictly under `${basePrefix}/route/${workspaceId}`.
+*   `POST /route/:workspaceId/_auth/refresh`: Authorizes workspace ownership/visibility **before** calling the OIDC `token_endpoint` using the encrypted `nocr_refresh` cookie. Returns `{"token": "<new JWT>", "expires_in": ...}` on success, `503` on transient IdP outages (preserving `nocr_refresh`), `401` only on definitive invalidation (clearing `nocr_refresh`), and preserves rotated `Set-Cookie` headers if post-refresh checks return `403`.
 
 ---
 
@@ -81,7 +86,7 @@ The core mechanism for handling short-lived access tokens. The gateway acts as a
 
 > [!NOTE]
 > **Separation of Concerns**:
-> - **Opt-In Delivery (1 & 2)**: Exposing credentials (headers/API) to the workspace container remains strictly opt-in per-pod to protect against credential leaks.
+> - **Delivery Modes (1 & 2)**: When `AUTH_ENABLED=true`, identity and credential header injection (`1`) is enabled by default for authenticated workspaces unless `no-auth` is set (`AUTH_INJECT_WORKSPACE_JWT` controls `x-workspace-jwt`), while `token-api` (`2`) and unauthenticated `inject-headers` (`AUTH_ENABLED=false`) remain opt-in per-pod.
 > - **Global Session Refresh (3)**: Transparent proxy-level refresh is a global gateway security feature. It is active for all requests to ensure user ownership checks and gateway session validation continue to function seamlessly after token expiration, regardless of whether the workspace has opted into credential delivery.
 > - **Explicit Refresh Endpoint**: The `POST /_auth/refresh` endpoint is part of the `token-api` mode. It allows frontend SPAs to explicitly trigger a refresh and get the new token value directly in their JavaScript memory.
 
@@ -95,13 +100,10 @@ The refresh token **never touches `localStorage`** or any JavaScript-accessible 
 #### B. Transparent Auth Hook Refresh
 The gateway's global `preHandler` auth hook is extended with a refresh step. When a request arrives:
 
-1. Try `Bearer` token / `?token=` parameter → JWT verify → mint `nocr_sess`
-2. Try `nocr_sess` cookie → HMAC verify
-3. Try `nocr_token` cookie → JWT verify → mint `nocr_sess`
-4. **Try `nocr_refresh` cookie** → decrypt → call OIDC `token_endpoint` with `grant_type=refresh_token` → on success:
-   - Verify the new access token
-   - Mint new `nocr_sess`, `nocr_token`, and `nocr_refresh` cookies (with rotated refresh token)
-   - Set `request.jwtPayload` and `request.token` with the fresh values
+1. Extract raw token from `Authorization: Bearer`, `?token=`, or `nocr_token` cookie (in that precedence order)
+2. If **no** raw token is present, try `nocr_sess` cookie → HMAC verify
+3. Otherwise verify the extracted JWT; if expired/invalid, try encrypted `nocr_refresh` cookie → singleflight OIDC `token_endpoint` refresh → verify refreshed JWT & mint `nocr_sess`, `nocr_token`, and rotated `nocr_refresh` cookies
+4. If `nocr_token` failed and refresh was not definitively rejected, fall back to valid `nocr_sess` (except on `nogoo9/auth-require-token="true"` workspaces, where `proxyPreHandler` runs a secondary refresh or rejects session-only requests with `401`)
 5. Fail → return `401` (or redirect for browser document requests — see Section D)
 
 By the time any downstream route handler (proxy, `_auth/token`, etc.) executes, `request.jwtPayload` and `request.token` are already populated with valid values. **Downstream applications require zero code changes.**

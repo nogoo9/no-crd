@@ -245,4 +245,10 @@ export const ANNOTATION_METADATA: AnnotationParam[] = [
 		description:
 			"Comma-separated list of OAuth scopes allowed to spawn workspaces from this template (e.g., `nogoo9:write`). Admins always bypass scope restrictions.",
 	},
+	{
+		key: ANNOTATION_KEYS.LAST_UPGRADE_ERROR,
+		type: "Annotation (String)",
+		description:
+			"Records the failure reason when a non-blocking workspace template upgrade fails or fast-fails (e.g., `ImagePullBackOff`), and is cleared once a subsequent upgrade completes. *(Available from v0.18.0)*",
+	},
 ];

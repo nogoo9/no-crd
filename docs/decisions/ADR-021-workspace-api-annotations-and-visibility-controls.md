@@ -36,9 +36,9 @@ The routing proxy (`proxyPreHandler` in HTTP and WebSocket upgrade checks) match
 | :--- | :--- | :--- |
 | `private` (default) | Allowed only if the caller's `userSub` matches the workspace's `nogoo9/user-sub` label/annotation. | Workspace owner data, main application console, or terminal access. |
 | `internal` | Allowed for any authenticated caller. | Generic status flags, health metrics, or shared tools. |
-| `admin` | Allowed if caller is the workspace owner, OR has the admin scope AND the admin role. | Admin-restricted metrics, monitoring, or debug helpers. |
-| `scope:<scope_name>` | Allowed if caller has the specified scope in their token (verified via `hasRequiredScope`). | Clients with specific API permissions (e.g. `scope:mcp:read`). |
-| `role:<role_name>` | Allowed if caller has the specified role in their token (verified via `hasRequiredRole`). | Users with specific organizational roles. |
+| `admin` | Allowed if caller is the workspace owner, in `AUTH_ADMIN_USERS`, OR has both the admin scope AND admin role (`isAdminUser`). | Admin-restricted metrics, monitoring, or debug helpers. |
+| `scope:<scope_name>` | Allowed if caller has the exact specified scope in their token (`hasRequiredScope(..., strict = true)`, no admin/write bypass). | Clients with specific API permissions (e.g. `scope:nogoo9:read`). |
+| `role:<role_name>` | Allowed if caller has the exact specified role in their token (`hasRequiredRole(..., strict = true)`, no default-role/admin bypass). | Users with specific organizational roles. |
 | Comma-separated list | Allowed if caller is the workspace owner, OR their `userSub` is in the list. | Specific shared users (e.g., `user-sub-1,user-sub-2`). |
 
 ### 3. Reserved API Defaults
@@ -57,4 +57,5 @@ For backwards compatibility and out-of-the-box security:
 
 | Date | Change |
 |------|--------|
-| 2026-06-13 | Promoted from `Proposed` to `Accepted`. Core annotation parsing (`parseWorkspaceApis`) is implemented in `src/mcp/templates.ts` and the `WORKSPACE_AUTH_MODE` annotation key is defined in `src/config/annotations.ts`. Proxy visibility enforcement and API route matching are operational. |
+| 2026-06-13 | Core annotation parsing (`parseWorkspaceApis`) implemented in `src/k8s/pods.ts` (re-exported via `src/k8s/index.ts`), and `WORKSPACE_AUTH_MODE` defined in `src/config/annotations.ts`. |
+| 2026-12-16 | Enforced `isAdminUser()` (`AUTH_ADMIN_USERS`) for `admin` visibility, exact `strict = true` matching (failing closed on empty suffixes) for `scope:`/`role:`, forced `private` visibility on `/_auth/*` routes, `405` with `Allow` header on method mismatch, and `WS`/`WEBSOCKET` method matching on WebSocket upgrades (`src/server/proxy-common.ts`, [ADR-032](./ADR-032-unified-proxy-trust-boundary-and-session-isolation.md)). |

@@ -21,7 +21,7 @@ Key requirements:
 Support **both YAML (default) and JSON** for local template files, with auto-detection for ConfigMap `data.spec`.
 
 - **Local files**: File extension determines the parser — `.yaml`/`.yml` → YAML, `.json` → JSON.
-- **ConfigMap `data.spec`**: Auto-detect — if the string starts with `{`, parse as JSON; otherwise parse as YAML. This is backward-compatible since all existing templates use JSON.
+- **ConfigMap `data.spec`**: Parsed via `yamlLoad()` in `parseSpecString()` (`src/k8s/local-templates.ts`), since YAML 1.2 is a strict superset of JSON and seamlessly parses both JSON (`{...}`) and YAML specs without brittle first-character sniffing.
 - **Default/recommended format**: YAML, since it's the k8s-native format.
 
 ### Wrapped file format

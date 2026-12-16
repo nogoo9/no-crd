@@ -11,10 +11,10 @@ The `@nogoo9/no-crd` single-page web UI (`src/ui/`) provides user authentication
 
 Users reported two usability and clarity issues in the UI dashboard:
 1. **Auto-Relogin Placement**: The "Auto-Relogin" toggle was located in the main navbar controls, creating visual clutter and confusing users who expected profile-related security controls to reside within the user profile menu.
-2. **MCP State Manual Refresh & Status Visibility**: Users wanted the ability to manually refresh MCP workspace state or disable automatic background polling entirely. In addition, the SSO session expiration warning banner ("Your SSO session is expiring soon. Click Refresh to maintain active workspace connections.") was displaying unconditionally or without clear connection to the manual refresh state.
+2. **MCP State Manual Refresh & Status Visibility**: Users wanted the ability to manually refresh MCP workspace state or disable automatic background polling entirely. In addition, the SSO session expiration warning banner ("Your SSO session expires in less than 5 minutes. Click Re-Authenticate to maintain active workspace connections.") was displaying unconditionally or without clear connection to the manual refresh state.
 
 ## Decision
-We updated the user interface layout and state management in `src/ui/app.tsx`:
+We updated the user interface layout and state management in `src/ui/app.tsx` (with OIDC expiry and manual sync controls later factored cleanly into `src/ui/hooks/useOidcAuth.ts`):
 
 1. **Profile Submenu Consolidation**: Moved the "Auto-Relogin" setting into a dedicated submenu inside the User Profile dropdown menu (`profile-menu`). When clicked, it toggles auto-relogin configuration without cluttering the primary navigation header.
 2. **Dedicated Manual Sync Control**: Introduced a prominent `[ 🔄 Sync ]` button featuring a clear sync icon definition (`I.sync`), placed in the top navigation bar and section headers.

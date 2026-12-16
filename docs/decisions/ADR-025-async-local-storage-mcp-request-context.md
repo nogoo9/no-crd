@@ -54,28 +54,29 @@ sequenceDiagram
 
 ### Implementation Details
 
-1. **Context Store Definition** ([`src/k8s/client.ts`](file:///home/eterna2/github/nogoo9-no-crd/src/k8s/client.ts)):
+1. **Context Store Definition** ([`src/k8s/auth.ts`](https://github.com/nogoo9/no-crd/blob/main/src/k8s/auth.ts)):
    ```typescript
-   export interface RequestContext {
-       jwtPayload?: Record<string, unknown>;
-   }
-
-   export const requestContextStore = new AsyncLocalStorage<RequestContext>();
+   export const requestContextStore = new AsyncLocalStorage<{
+       jwtPayload?: any;
+   }>();
    ```
 
-2. **HTTP Middleware Binding** ([`src/server/routes/mcp.ts`](file:///home/eterna2/github/nogoo9-no-crd/src/server/routes/mcp.ts)):
+2. **HTTP Middleware Binding** ([`src/server/routes/mcp.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/routes/mcp.ts)):
    ```typescript
-   // Wrap transport.handleRequest inside requestContextStore.run
+   // Wrap transport.handleRequest inside requestContextStore.run (also bound globally in auth preHandler)
    await requestContextStore.run({ jwtPayload }, async () => {
-       await transport.handleRequest(request.raw, reply.raw);
+       await transport.handleRequest(standardReq);
    });
    ```
 
-3. **Tool Handler Access** ([`src/mcp/spawner/handlers.ts`](file:///home/eterna2/github/nogoo9-no-crd/src/mcp/spawner/handlers.ts)):
+3. **Tool Handler Access** ([`src/mcp/shared.ts`](https://github.com/nogoo9/no-crd/blob/main/src/mcp/shared.ts)):
    ```typescript
-   function resolveActiveJwt(jwtPayload?: Record<string, unknown>): Record<string, unknown> | undefined {
+   export function resolveActiveJwt(jwtPayload?: unknown): unknown {
        const store = requestContextStore.getStore();
-       return jwtPayload || store?.jwtPayload;
+       // Never allow caller-supplied args.jwtPayload to spoof identity when AUTH_ENABLED=true
+       return config.auth.enabled
+           ? store?.jwtPayload
+           : jwtPayload || store?.jwtPayload;
    }
    ```
 

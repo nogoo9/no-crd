@@ -38,11 +38,11 @@ Introduce a `MANAGED_ONLY` configuration parameter (default: `true`) that gates 
 
 - **`list_pods`**: Appends `nogoo9/managed-by=nogoo9-spawner` to the label selector. Returns `unmanagedCount` in structured output (total pods minus managed pods).
 - **`get_pod`, `delete_pod`, `patch_pod`, `get_pod_logs`**: After fetching the pod, verify it carries the managed-by label. Deny access with "Pod not found or access denied" if missing.
-- **`create_pod`**: Auto-applies `nogoo9/managed-by=nogoo9-spawner` to labels. This ensures pods created via MCP tools are always visible under managed-only mode.
+- **`create_pod`**: Auto-applies `nogoo9/managed-by=nogoo9-spawner` (and `nogoo9/user-sub` when auth is enabled). As hardened in v0.19.0 ([ADR-031](./ADR-031-fail-closed-identity-validation-and-pod-guardrails.md)), callers cannot pass reserved `app` or `nogoo9/*` labels (`assertNoReservedPodLabels`), reserved `nogoo9/*` annotations (`assertNoReservedPodAnnotations`), or privileged PodSpec/patch escalation fields as non-admins.
 - **Spawner tools** (`spawn_workspace`, `stop_workspace`, `list_workspaces`, `get_workspace`): Already filter by `nogoo9/type=workspace` and apply `nogoo9/managed-by`. No changes needed.
 
 ### UI impact
-A new `get_capabilities` tool exposes `{ enabledTools, managedOnly, authEnabled, isAdmin }` to the embedded dashboard. The UI disables buttons for tools that are not in `enabledTools` (e.g., hides Delete button if `delete_pod` is not permitted by RBAC).
+A new `get_capabilities` tool exposes `{ enabledTools, managedOnly, authEnabled, isAdmin, version }` to the embedded dashboard. The UI disables buttons for tools that are not in `enabledTools` (e.g., hides Delete button if `delete_pod` is not permitted by RBAC).
 
 ## Alternatives Considered
 
@@ -67,3 +67,9 @@ A new `get_capabilities` tool exposes `{ enabledTools, managedOnly, authEnabled,
 - **No breaking change**: Existing spawner workflows already apply the managed-by label. Only raw `create_pod` gains the auto-label behavior.
 - **Opt-out path**: Operators who need full visibility set `MANAGED_ONLY=false` and accept the risk.
 - **UI adapts**: The dashboard hides or disables actions that the server won't allow, preventing confusing error states.
+
+## Amendments
+
+| Date | Change |
+|------|--------|
+| 2026-12-16 | Clarified `create_pod` and `patch_pod` guardrails ([ADR-031](./ADR-031-fail-closed-identity-validation-and-pod-guardrails.md)): while the server still auto-applies `nogoo9/managed-by=nogoo9-spawner` on `create_pod`, caller-supplied `app` or `nogoo9/*` labels and reserved `nogoo9/*` annotations are now explicitly rejected, and non-admin callers cannot supply privileged PodSpec/patch fields. Added `version` to `get_capabilities`. |

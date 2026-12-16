@@ -20,8 +20,8 @@ We needed to establish clear architectural boundaries for runtime execution, pro
 We formalized the cross-runtime execution contract and end-to-end testing boundary:
 
 1. **Production Deployment Runtime Contract**: Production container deployments (`moon run mcp:deploy`, `bun run run:node`, or Docker release images) execute on **Node.js**. Node.js provides verified, 100% compliant TCP socket upgrade detachment and pass-through for interactive workspace applications (`ttyd`, VNC, IDE extensions).
-2. **Automated Unit Testing & Mocking**: Unit tests in `src/server/index.test.ts` mock `net.Socket` events directly, running with 100% pass rates under both Bun (`bun test`) and Node (`node --test`).
-3. **Real-Client E2E Test Gating (`ws-e2e.test.ts`)**: Real-client WebSocket integration tests in `src/server/ws-e2e.test.ts` (which spin up real HTTP/WS servers and connect real client `ws.WebSocket` instances) execute fully under Node.js runtime. Under Bun runtime (`bun test`), real-client tests use `test.skipIf(isBun)` to bypass Bun's `node:http` emulation limitation, avoiding false positive test runner failures while ensuring full CI quality gate validation under Node.js.
+2. **Automated Unit Testing & Socket Mocking**: Mocked `net.Socket` upgrade & backpressure tests live in `src/server/ws-e2e.test.ts` (running under `bun test`), while real TCP WebSocket client-server E2E suites (`WS-1` through `WS-6`) live in `scripts/test-e2e-ws-node.ts` (using `node:test`) and execute on Node.js via `bun run test:e2e-ws`.
+3. **Real-Client E2E Test Gating (`ws-e2e.test.ts` & `scripts/test-e2e-ws-node.ts`)**: Real-client WebSocket integration tests in `src/server/ws-e2e.test.ts` use `test.skipIf(isBun)` to document Bun's `node:http` limitation transparently, while `bun run test:e2e-ws` bundles and runs `scripts/test-e2e-ws-node.ts` directly under `node --test` as the CI WebSocket quality gate.
 4. **Documentation Alignment**: Document the Bun `node:http` WebSocket upgrade limitation prominently across developer guides (`docs/developer/cross-runtime-design.md`), deployment docs (`docs/deploy/architecture.md`), getting started guides (`docs/getting-started.md`), and inline code headers (`src/server/ws-proxy.ts`).
 
 ## Alternatives Considered
@@ -39,4 +39,4 @@ We formalized the cross-runtime execution contract and end-to-end testing bounda
 ## Consequences
 - Single unified codebase (`src/server/ws-proxy.ts`) serves Node.js, Bun, and Deno targets.
 - Production container deployments running Node.js deliver rock-solid, 100% reliable WebSocket proxying.
-- Automated test suites (`bun run test`) pass 100% clean across all 19 test files with zero failures.
+- Automated test suites (`bun test src/ scripts/update-docs.test.ts`) pass across all 37 `src/` test files (plus `scripts/update-docs.test.ts`), complemented by Node.js real-socket WebSocket E2E (`bun run test:e2e-ws`).

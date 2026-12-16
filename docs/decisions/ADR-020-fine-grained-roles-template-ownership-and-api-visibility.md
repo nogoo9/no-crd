@@ -66,7 +66,7 @@ As the `@nogoo9/no-crd` platform moves towards multi-tenant hardening, we need t
    - Standard read/view operations require `"nogoo9:read"`.
    - Admin operations require `"nogoo9:admin"`.
    - **Scope Hierarchy**: `"nogoo9:admin"` implies `"nogoo9:write"` and `"nogoo9:read"`. `"nogoo9:write"` implies `"nogoo9:read"`.
-   - **Scope Bypass**: If the token completely lacks a scope claim, scope validation is bypassed (delegating to roles check).
+   - **Fail-Closed Scope Enforcement ([ADR-031](./ADR-031-fail-closed-identity-validation-and-pod-guardrails.md))**: If a required scope (`AUTH_REQUIRED_*_SCOPE`) is non-empty and the token lacks a matching scope (or omits scopes entirely), `hasRequiredScope()` fails closed and returns `false`. Scope validation is bypassed only when `AUTH_REQUIRED_*_SCOPE=""` or the user is listed in `AUTH_ADMIN_USERS`.
 
 ### Granular Scopes Matrix
 
@@ -86,7 +86,7 @@ The final decision is derived from both the **Scope** (client authorization) and
 
 | Token Scope | Token Role | Action Category | Access Decision | Rationale |
 | :--- | :--- | :--- | :---: | :--- |
-| *Missing* | `["viewer"]` | `workspace:write` | **Allowed (Isolated)** | Scope bypass; role `viewer` has workspace write access (own workspaces only). |
+| *Missing* | `["viewer"]` | `workspace:write` | **Blocked (`403`)** | Fail-closed scope check rejects missing scope when `AUTH_REQUIRED_WRITE_SCOPE` is non-empty (unless caller is in `AUTH_ADMIN_USERS`). |
 | `"nogoo9:read"` | `["viewer"]` | `workspace:write` | **Blocked** | Token lacks required scope `"nogoo9:write"` for mutation. |
 | `"nogoo9:write"` | `["viewer"]` | `workspace:write` | **Allowed (Isolated)** | Scope and role match (allowed for own workspaces). |
 | `"nogoo9:write"` | `["viewer"]` | `template:create` | **Blocked** | Role `viewer` is blocked from creating templates. |
@@ -102,11 +102,11 @@ The final decision is derived from both the **Scope** (client authorization) and
    To support granular and dynamic route-level visibility controls, we delegate proxy route matching and access verification to annotations as defined in [ADR-021](./ADR-021-workspace-api-annotations-and-visibility-controls.md).
 
 5. **Template Creator Tagging, Visibility, & Local Protection**:
-   - Update `create_template` (in `src/mcp/templates.ts`) to stamp the ConfigMap with the creator's subject ID using label/annotation `nogoo9/user-sub`.
+   - Update `create_template` (in `src/mcp/templates/index.ts`) to stamp the ConfigMap with the creator's subject ID using label/annotation `nogoo9/user-sub`, reject shadowing any existing local/built-in template name, and enforce non-admin PodSpec and template annotation guardrails (`assertSafeNonAdminPodSpec`, `assertSafeNonAdminTemplateAnnotations`).
    - In `update_template` and `delete_template` tools:
      - Check if the template name corresponds to a local filesystem template. If yes, reject the request with `403 Forbidden` (Local templates are immutable).
-     - For ConfigMap templates, verify that the caller is the creator (`userSub === creatorSub`) or has the `admin` role.
-   - *Visibility*: Templates created by Writers are globally visible/spawnable by any authenticated user, but only the creator or an Admin can edit or delete them.
+     - For ConfigMap templates, require `userSub === creatorSub` (templates lacking `nogoo9/user-sub` are admin-only) or `isAdminUser` (`admin` role + `nogoo9:admin` scope or `AUTH_ADMIN_USERS`).
+   - *Visibility*: ConfigMap templates are listable globally unless restricted for spawning/upgrading via `nogoo9/allowed-roles` and `nogoo9/allowed-scopes` ([ADR-027](./ADR-027-template-role-and-scope-authorization-annotations.md)), and only the creator or an Admin can edit or delete them.
 
 6. **UI Capabilities Adaptation**:
    - Enable the "Stop Workspace" and "Upgrade" button in the active workspace list for Admin users on shared/non-owned sandboxes, while keeping the "Open Workspace" link hidden/disabled for non-owned workspaces.

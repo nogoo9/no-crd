@@ -84,8 +84,8 @@ OAUTH_CLIENT_SECRET="your-client-secret"
 
 ## 🎯 Audience Claim Verification
 To prevent token replay attacks, the server validates the `aud` claim:
-- **Expected Audience Resolution**: Set via `JWT_AUDIENCE` in the environment. If not provided, it resolves dynamically from the request protocol and host header (supporting reverse-proxied URLs).
-- **Prefix Matching**: In alignment with the MCP specs, the path of the token's `aud` claim must be a prefix of the expected audience path. For example, a token signed for `http://localhost:3000/` satisfies an expected audience of `http://localhost:3000/mcp`.
+- **Expected Audience Resolution**: Set via `JWT_AUDIENCE` in the environment (falling back to `OAUTH_CLIENT_ID`, or resolved dynamically from the verified request protocol and host headers when `TRUST_PROXY` allows).
+- **Prefix Matching**: In alignment with RFC 8707 / MCP resource indicator rules (`checkResourceAllowed()` in `src/k8s/auth.ts`), the **configured/expected audience path must be a path-boundary prefix of the token's `aud` claim**. For example, a token signed for `http://localhost:3000/mcp` satisfies an expected audience of `http://localhost:3000/`.
 
 ---
 
@@ -101,13 +101,13 @@ Access control checks are evaluated against both the client application's capabi
 | `AUTH_REQUIRED_READ_ROLE` | `"viewer"` | Role required for read/view operations. |
 | `AUTH_REQUIRED_WRITE_ROLE` | `"user"` | Role required for write/mutation operations. |
 | `AUTH_ADMIN_ROLE` | `"admin"` | Role required for administrator access. |
-| `AUTH_DEFAULT_ROLE` | `"viewer"` | Fallback role used if the token contains no roles or scopes. |
+| `AUTH_DEFAULT_ROLE` | `"viewer"` | Fallback role applied if the token contains no roles (`userRoles.length === 0`). |
 
 ### Access Control Rules & Bypasses
-* **Admin Hardening**: Administrative operations require BOTH the admin role (`AUTH_ADMIN_ROLE`) and the admin scope (`AUTH_REQUIRED_ADMIN_SCOPE`).
-* **Scope Hierarchy**: The admin scope is a superset. If a token contains the admin scope, it automatically satisfies standard read (`AUTH_REQUIRED_READ_SCOPE`) and write (`AUTH_REQUIRED_WRITE_SCOPE`) scope validation checks.
-* **Scope Bypass**: If a token lacks a scope claim completely (i.e. `scope` or `scp` fields are absent or null), the scope checks are bypassed, delegating access checks solely to the roles claim.
-* **Claim Extraction Customization**: Extract user identity from custom claims using `AUTH_SUB_JSONPATH` (defaults to `$.sub`). Extract roles using `AUTH_ROLES_JSONPATH` (defaults to `$.realm_access.roles`).
+* **Admin Hardening**: Administrative operations require BOTH the admin role (`AUTH_ADMIN_ROLE`) and the admin scope (`AUTH_REQUIRED_ADMIN_SCOPE`), or membership in the explicit `AUTH_ADMIN_USERS` allowlist.
+* **Scope Hierarchy**: Admin scope (`nogoo9:admin`) satisfies read and write checks, and write scope (`nogoo9:write`) satisfies read checks (except `scope:<x>` API visibility, which checks exact scope matches).
+* **Fail-Closed Scope Enforcement**: Whenever a required scope (`AUTH_REQUIRED_READ_SCOPE`, `AUTH_REQUIRED_WRITE_SCOPE`, or `AUTH_REQUIRED_ADMIN_SCOPE`) is non-empty, tokens missing `scope`/`scp` claims fail closed with `403 Forbidden`. Scope validation is bypassed only when the corresponding `AUTH_REQUIRED_*_SCOPE` variable is explicitly set to `""` (or the caller is in `AUTH_ADMIN_USERS`).
+* **Claim Extraction Customization**: Extract user identity from custom claims using `AUTH_SUB_JSONPATH` (defaults to `$.sub`). Extract roles using `AUTH_ROLES_JSONPATH` (`$.realm_access.roles`) and scopes using `AUTH_SCOPE_JSONPATH` (`$.scope`). Custom JSONPaths do not fall back silently to `$.roles`/`$.scp`.
 
 ---
 
@@ -168,10 +168,9 @@ To keep sessions resilient and survive short access token lifetimes:
 - **Proxy Trust & Cookie `Secure` Attribute**: Set `TRUST_PROXY=true` (or CIDR/hop count; default `false`) when terminating TLS at a reverse proxy/Ingress so `AUTH_COOKIE_SECURE=auto` accurately detects `X-Forwarded-Proto: https` (or set `AUTH_COOKIE_SECURE=true` explicitly).
 - **Internal Peer Port Isolation**: Multi-replica zero-`secrets`-RBAC peer key discovery binds `/internal/session-key` on `INTERNAL_PORT` (`3001`, pod-internal only) rather than the public traffic port (`PORT`).
 - **CSRF-Safe Logout**: `/logout` and `/mcp/logout` require `POST` (`GET` returns `405 Method Not Allowed` with `Allow: POST`) and scope workspace cookie clearing strictly to authenticated caller pods.
-- **Stale Cookie Cleanup**: If a refresh attempt fails (e.g. the IdP rejects an expired refresh token), the gateway immediately clears the `nocr_refresh` cookie to prevent repeated futile round-trips to the IdP.
-- **Refresh Token Rotation Safety**: The gateway supports strict refresh token rotation via a singleflight deduplication pattern — concurrent requests for the same token are coalesced into a single IdP round-trip, preventing race conditions where a second request would find the token already revoked. See [Refresh Token Rotation & Singleflight](./architecture.md#refresh-token-rotation--singleflight-deduplication) in the Architecture Guide.
-- **Popup SSO Renewal**: In environments where refresh tokens are restricted, the dashboard displays a warning banner 60 seconds before token expiration. Clicking "Renew" launches a user-initiated login popup window to renew the session with the IdP without leaving the page.
-- **Cross-Tab Synchronization**: Token state updates are synchronized across all open browser tabs and workspace sessions via window `storage` listeners.
+- **Stale Cookie Cleanup**: Only when the IdP definitively rejects a refresh token (HTTP `400`/`401`, `invalid_grant`, or `invalid_token`) does the gateway immediately clear `nocr_refresh`; transient `5xx`/network outages preserve the cookie so temporary IdP hiccups do not terminate user sessions.
+- **Refresh Token Rotation Safety**: The gateway supports strict refresh token rotation via a singleflight deduplication pattern (keyed by SHA-256 hash with a 5-second post-settlement grace cache) — concurrent requests for the same token coalesce into one IdP round-trip cleanly. See [Refresh Token Rotation & Singleflight](./architecture.md#refresh-token-rotation-singleflight-deduplication) in the Architecture Guide.
+- **Proactive Expiry Warning**: When auto-relogin is disabled (`!isAutoRefresh`), the dashboard checks expiry every 10s and displays a warning banner within **5 minutes (300 seconds)** of expiration with a `"Re-Authenticate"` button that initiates a standard PKCE redirect.
 
 #### Cookie TTL & Security Configuration
 
@@ -208,10 +207,15 @@ The gateway validates the user's cookies/token, then **rewrites request headers*
 
 | Header | Value | Always Present |
 |---|---|---|
-| `x-user-sub` | User's K8s-label-safe OIDC subject claim (e.g. `alice-smith`) | Yes (if JWT has valid `sub`) |
+| `x-user-sub` | User's K8s-label-safe OIDC subject claim (e.g. `alice-smith`) | Yes (when `!no-auth` and authenticated) |
+| `x-forwarded-user` | Same verified K8s-label-safe subject claim | Yes (when `!no-auth` and authenticated) |
 | `x-user-roles` | Comma-separated roles (e.g. `user,admin`) | If roles claim exists |
-| `authorization` | `Bearer <JWT access token>` | If raw token is available |
-| `x-workspace-jwt` | Raw JWT access token (same as Bearer) | If `AUTH_INJECT_WORKSPACE_JWT=true` |
+| `x-forwarded-email` | Caller `email` claim | If present on JWT payload |
+| `authorization` | `Bearer <JWT access token>` (caller `authorization` scrubbed on session-only requests) | If raw token is available |
+| `x-workspace-jwt` | Raw JWT access token (same as Bearer) | If `AUTH_INJECT_WORKSPACE_JWT=true` and raw token available |
+
+> [!NOTE]
+> Inbound `x-user-sub`, `x-forwarded-user`, `x-user-roles`, `x-forwarded-email`, `x-workspace-jwt`, `authorization`, and gateway `nocr_*` cookies are unconditionally scrubbed before upstream forwarding (`buildSanitizedUpstreamHeaders`) to prevent header spoofing and session-cookie leakage.
 
 > [!IMPORTANT]
 > The extracted subject from `AUTH_SUB_JSONPATH` (default `$.sub`) MUST satisfy Kubernetes label value constraints (`1–63` characters matching `^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`, no `@` or `|`). Requests carrying non-conforming subjects fail closed with HTTP `403 Forbidden` (`InvalidUserIdentityError`). If your OIDC provider places email addresses in `sub`, configure `AUTH_SUB_JSONPATH` to point to a label-safe claim (such as `$.preferred_username` or `$.custom_user_id`).
@@ -239,8 +243,8 @@ Exposes local endpoints that your workspace SPA can query to obtain the authenti
 Returns the current session and (if available) raw JWT token:
 
 ```javascript
-// In your workspace SPA (running inside the container)
-const resp = await fetch('/_auth/token', { credentials: 'include' });
+// In your workspace SPA (relative to /route/<workspace-id>/)
+const resp = await fetch('./_auth/token', { credentials: 'include' });
 const data = await resp.json();
 
 // Response format:
@@ -262,7 +266,7 @@ const apiResp = await fetch('https://api.company.com/data', {
 ```
 
 > [!NOTE]
-> The `/_auth/token` path is relative to your workspace route. From inside the container (where the browser is rendering your SPA), you request `/_auth/token` and the gateway intercepts it before it reaches your container.
+> The `_auth/*` routes live under your workspace route prefix (`/route/<workspace-id>/_auth/*`), so relative paths like `./_auth/token` resolve cleanly both with and without `BASE_URL`, and are intercepted by the gateway before reaching your container. Also note `_auth/token` and `_auth/authorize` strictly enforce `private` owner-only visibility regardless of `nogoo9/api.*` annotations.
 
 #### `GET /route/<workspace-id>/_auth/authorize`
 
@@ -271,7 +275,7 @@ Redirect-based OIDC flow for workspace SPAs. Redirects the browser to the worksp
 ```javascript
 // Redirect the user to get a fresh token
 const callbackUrl = encodeURIComponent(window.location.href);
-window.location.href = `/_auth/authorize?redirect_uri=${callbackUrl}&response_mode=fragment`;
+window.location.href = `./_auth/authorize?redirect_uri=${callbackUrl}&response_mode=fragment`;
 
 // After redirect, your SPA reads the token from the URL fragment:
 // https://gateway/route/ws-1/app#token=eyJhbGci...
@@ -283,7 +287,7 @@ const token = hash.get('token');
 
 | Parameter | Required | Description |
 |---|---|---|
-| `redirect_uri` | **Yes** | Same-origin URL to redirect back to (open-redirect protection enforced) |
+| `redirect_uri` | **Yes** | Same-origin URL strictly under `${basePrefix}/route/<workspace-id>` (blocks control chars, backslashes, and open redirects) |
 | `response_mode` | No | `fragment` (default) appends `#token=...`, `query` appends `?token=...` |
 
 #### `POST /route/<workspace-id>/_auth/refresh`
@@ -293,7 +297,7 @@ Silently refreshes an expired access token using the encrypted refresh cookie (`
 ```javascript
 // When the token expires, call refresh
 async function refreshToken() {
-  const resp = await fetch('/_auth/refresh', {
+  const resp = await fetch('./_auth/refresh', {
     method: 'POST',
     credentials: 'include'  // Sends the nocr_refresh HttpOnly cookie
   });
@@ -305,18 +309,18 @@ async function refreshToken() {
   }
 
   // If refresh fails (e.g. refresh token expired), redirect to login
-  window.location.href = '/_auth/authorize?redirect_uri=' +
+  window.location.href = './_auth/authorize?redirect_uri=' +
     encodeURIComponent(window.location.href);
 }
 ```
 
 **How the refresh flow works:**
-1. Your SPA calls `POST /_auth/refresh` with cookies
-2. The gateway decrypts the `nocr_refresh` cookie using AES-256-GCM
-3. It exchanges the refresh token with the Identity Provider for a new access token (concurrent requests are deduplicated via singleflight)
-4. It verifies the refreshed user still owns the workspace pod
+1. Your SPA calls `POST ./_auth/refresh` with cookies
+2. The gateway authorizes workspace ownership/visibility **before** decrypting `nocr_refresh` via AES-256-GCM
+3. It exchanges the refresh token with the Identity Provider for a new access token (concurrent requests are coalesced via singleflight)
+4. It verifies the refreshed user still owns/can access the workspace pod (`403` still preserves rotated cookies to avoid burning single-use refresh tokens)
 5. It updates all three cookies (`nocr_sess`, `nocr_refresh`, `nocr_token`) with dynamically computed TTLs and returns the new token
-6. If the refresh fails (expired/revoked token), the `nocr_refresh` cookie is cleared and a `401` is returned
+6. On definitive invalidation (`400`/`401`/`invalid_grant`), `nocr_refresh` is cleared and `401` is returned; on transient IdP outages, `nocr_refresh` is preserved and `503` is returned
 
 ### 3. `no-auth` — Public Workspaces
 
@@ -330,7 +334,7 @@ annotations:
 **Behavior:**
 - No `x-user-sub` or `authorization` headers are injected
 - No ownership verification — any user (or anonymous request) can access the workspace
-- `_auth/token` and `_auth/authorize` endpoints return 403 (not applicable)
+- `_auth/token`, `_auth/authorize`, and `_auth/refresh` return `403` unless `token-api` is also included in `nogoo9/workspace-auth-mode`
 
 > [!WARNING]
 > Only use `no-auth` for genuinely public workspaces (e.g. demo environments, documentation sites). Any data in the workspace container is accessible to anyone who knows the workspace URL.

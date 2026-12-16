@@ -4,7 +4,7 @@
 
 If you discover a security vulnerability in this project, please report it responsibly.
 
-**Email:** Create a private [security advisory](https://github.com/nogoo9/no-crd/security/advisories/new) on GitHub.
+**GitHub Security Advisory:** Create a private [security advisory](https://github.com/nogoo9/no-crd/security/advisories/new) on GitHub.
 
 Please include:
 - Description of the vulnerability

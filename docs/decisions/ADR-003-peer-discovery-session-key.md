@@ -20,7 +20,7 @@ Implement a **peer discovery** mechanism as step 3 in the key resolution cascade
 
 ### How it works
 1. When neither env vars (`PROXY_SESSION_SECRET`/`JWT_SECRET`) nor the Kubernetes `Secret` resolve the key, the server binds a dedicated pod-internal Fastify listener (`INTERNAL_PORT`, default `3001`) exposing only `GET /internal/session-key` (omitted from `PORT`, Service, and Ingress)
-2. When a new pod starts and needs a key, it uses the existing `listNamespacedPod` RBAC to find sibling controller pods (excluding spawned workspace pods tagged with `nogoo9/type=workspace` or `nogoo9/managed-by=nogoo9-spawner`). The label selector is derived dynamically from the pod's own `app` label (falling back to `app=nogoo9-mcp` if introspection fails), so it works with custom deployment names.
+2. When a new pod starts and needs a key, it uses the existing `listNamespacedPod` RBAC to find sibling controller pods (excluding spawned workspace pods tagged with `nogoo9/type=workspace` or `nogoo9/managed-by=nogoo9-spawner`). The label selector is derived dynamically from the pod's own `app` label or `app.kubernetes.io/name` (falling back to `app=nogoo9-mcp`), preferring `Ready=True` pods and excluding pods in fatal waiting states.
 3. Pods are sorted by `creationTimestamp` (then name for deterministic tiebreak). The **oldest active pod** is the leader.
 4. Once the oldest controller pod generates a key — or a follower adopts one — it serves `/internal/session-key` on `INTERNAL_PORT` for future peers
 5. If this pod is _not_ the oldest, it queries each older peer's pod IP for the key via `GET http://<podIP>:<INTERNAL_PORT>/internal/session-key`
@@ -69,7 +69,7 @@ Implement a **peer discovery** mechanism as step 3 in the key resolution cascade
 ## Consequences
 - No new RBAC permissions required — uses existing pod-listing permission
 - Multi-replica deployments get automatic key sharing without explicit configuration
-- The internal endpoint adds one route to the Fastify server (minimal surface area)
+- The internal endpoint runs on an isolated pod-internal listener (`HOST:INTERNAL_PORT`, throwing at boot if `INTERNAL_PORT === PORT`) kept off public ingress ports and Services
 - If the leader pod dies and is replaced, the replacement queries surviving peers — seamless recovery
 - The 4-step cascade (env → k8s Secret → peer → in-memory) provides progressive fallback
 - Dynamic label selector derivation means the feature works with custom deployment names without configuration
