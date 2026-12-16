@@ -10,7 +10,7 @@ Accepted
 
 ## Context
 
-When a user attempts to access a protected workspace route (e.g. `/route/workspace-1/index.html`) without a valid session, the gateway backend intercepts the request via the routing proxy auth guard (`requireRouteAuth`). 
+When a user attempts to access a protected workspace route (e.g. `/route/workspace-1/index.html`) without a valid session, the gateway backend intercepts the request via the routing proxy auth guard (`proxyPreHandler`), stripping any `?token=` query parameter (`stripTokenQueryParam()`) before redirecting. 
 
 Following [ADR-013](/decisions/ADR-013-workspace-app-authorization.md), the backend handles unauthenticated browser document requests (`Accept: text/html`) by redirecting the user's browser to the dashboard root index containing a `redirect_uri` parameter:
 ```
@@ -27,6 +27,7 @@ Extend the frontend UI configuration and OIDC hooks to preserve and recover the 
 
 1. **Safe Redirect Validation (CWE-601 Prevention)**:
    Implement a strict safety filter in the client to ensure the redirect destination is safe. A redirect destination is considered safe only if:
+   - Contains no ASCII control characters or backslashes (`/[\x00-\x1f\x7f\\]/`, `isSafeRedirectUri` in `src/ui/utils.ts`).
    - It is a relative path starting with a single `/` and NOT `//` (to prevent protocol-relative open redirects).
    - Or, when parsed as a full URL, its origin matches `window.location.origin`.
 
@@ -34,10 +35,10 @@ Extend the frontend UI configuration and OIDC hooks to preserve and recover the 
    On load, the dashboard parses the URL query parameter `redirect_uri`. If present and validated as safe, it is stored in `sessionStorage` under `nocr_post_login_redirect_uri` so it survives the OIDC redirect to the Identity Provider. The query parameter is then stripped from the address bar via `window.history.replaceState` to maintain clean URLs.
 
 3. **Active Token Immediate Redirection**:
-   If the user already has a valid, unexpired token in local storage upon landing on `/nocr/?redirect_uri=...`, the dashboard bypasses rendering the dashboard view entirely and redirects the browser immediately back to the target workspace (appending the token as a query parameter or hash fragment depending on configuration).
+   If the user already has a valid, unexpired token in local storage upon landing on `/nocr/?redirect_uri=...`, `useOidcAuth` (`src/ui/hooks/useOidcAuth.ts`) calls `mintGatewaySession()` (`GET ${basePath}/permissions` with Bearer token) to mint `nocr_sess` and redirects cleanly via `buildPostLoginRedirectUrl()` (appending `?token=` only when `!hasRefreshStored`, never a hash fragment).
 
 4. **Callback Token Exchange Recovery**:
-   Once the OIDC code exchange callback succeeds and retrieves the access token, the app checks `sessionStorage` for the stored `nocr_post_login_redirect_uri`. If found, it clears the item from storage and immediately redirects the user back to the workspace with the newly acquired token, bypassing the dashboard homepage.
+   Once the OIDC code exchange callback succeeds and retrieves the access token, `POST ${basePath}/auth/set-refresh` stores any refresh token into `nocr_refresh`, `mintGatewaySession()` mints `nocr_sess`, and the app consumes `nocr_post_login_redirect_uri` from `sessionStorage` to redirect the user back to the workspace (`?token=` only when `!hasRefreshStored`).
 
 ## Alternatives Considered
 

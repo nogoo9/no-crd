@@ -3,11 +3,13 @@
 		"src/index.ts",
 		"src/server/index.ts",
 		"src/cli.ts",
-		"src/k8s/index.ts",
+		"src/config/index.ts",
+		"src/auth/index.ts",
 		"src/mcp/server.ts"
 	],
 	"out": "docs/api",
 	"plugin": ["typedoc-plugin-markdown", "typedoc-vitepress-theme"],
 	"docsRoot": "docs",
-	"readme": "none"
+	"readme": "none",
+	"excludeInternal": true
 }

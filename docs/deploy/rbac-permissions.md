@@ -68,12 +68,16 @@ metadata:
 rules:
   # Pod orchestration & workspace management
   - apiGroups: [""]
-    resources: ["pods"]
+    resources: ["pods", "pods/status"]
     verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
   # Pod log streams
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  # Pod lifecycle events (for get_workspace_events)
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
   # Namespace auto-discovery
   - apiGroups: [""]
     resources: ["namespaces"]
@@ -88,16 +92,8 @@ rules:
     verbs: ["get", "list", "create", "update", "patch", "delete"]
 ```
 
-#### ServiceAccount & Binding
-```yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: nogoo-mcp-sa
-  namespace: nogoo9
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+> [!NOTE]
+> **Secrets RBAC is Optional**: `@nogoo9/no-crd` does **not** require `secrets` permissions in your Role/ClusterRole. If `secrets` `get`/`create` is omitted, `resolveSessionSecret()` automatically falls back to pod-to-pod peer discovery over `INTERNAL_PORT` (`3001`) using existing `pods:list` permissions (or `PROXY_SESSION_SECRET`/`JWT_SECRET` when explicitly set).
 metadata:
   name: nogoo-mcp-cluster-binding
 subjects:
@@ -125,12 +121,16 @@ metadata:
 rules:
   # Pod orchestration & workspace management
   - apiGroups: [""]
-    resources: ["pods"]
+    resources: ["pods", "pods/status"]
     verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
   # Pod log streams
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  # Pod lifecycle events (for get_workspace_events)
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
   # ConfigMap-based pod templates
   - apiGroups: [""]
     resources: ["configmaps"]

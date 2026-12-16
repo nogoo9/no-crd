@@ -15,7 +15,7 @@ In multi-team Kubernetes clusters, different pod templates offer varying levels 
    - Annotations accept comma-separated lists of allowed OIDC roles or scopes.
 2. **Evaluation Strategy (AND Logic)**:
    - In `verifyTemplateAccessOrThrow()`, when a template specifies both `nogoo9/allowed-roles` and `nogoo9/allowed-scopes`, non-admin callers must possess **at least one** allowed role **AND** **at least one** allowed scope.
-   - If a caller fails either requirement, workspace spawning is rejected with a `403 Forbidden` error specifying the missing capability.
+   - If a caller fails either requirement, workspace spawning, upgrading (`upgrade_workspace`), and direct template pod creation (`create_pod_from_template`) are rejected with a `403 Forbidden` error specifying the missing capability.
 3. **Administrator Bypass**:
    - Administrators bypass template restriction annotations.
 4. **Metadata Reporting**:

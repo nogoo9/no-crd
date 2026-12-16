@@ -16,7 +16,7 @@ If a follower pod started receiving client traffic before it completed peer disc
 
 ## Decision
 
-Modify the health check endpoints (`/healthz` and `/mcp/healthz`) in [mcp.ts](file:///home/eterna2/github/nogoo9-no-crd/src/server/routes/mcp.ts) to verify the status of the session key:
+Modify the health check endpoints (`/healthz` and `/mcp/healthz`) in [`src/server/routes/mcp.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/routes/mcp.ts) to verify the status of the session key:
 
 1. Retrieve the session key using `getSessionKey()`.
 2. If the key is empty (`""`), return a status of `503 Service Unavailable` with a structured error payload:
@@ -36,7 +36,7 @@ This ensures that Kubernetes does not route public traffic to a booting replica 
 - **Rejected**: Binds to the port immediately, exposing a race window where incoming requests fail decrypting cookies due to a missing session key.
 
 ### Block Fastify `.listen()` until the key is resolved
-- **Rejected**: If follower pods cannot bind their port, they cannot serve the internal key endpoint, causing a deadlock where no pod can establish/share the key. Binding the port but returning 503 on health checks solves this.
+- **Rejected**: If startup awaited key resolution synchronously before `.listen()`, follower pods could not expose readiness probes while polling peers. Instead, the public `PORT` binds immediately so `/healthz` returns `503` while resolution runs asynchronously, and `/internal/session-key` is hosted separately on a dedicated `INTERNAL_PORT` listener bound inside `onKeyReady` only once a key is resolved (when env/Secret did not already provide it; see [ADR-003](./ADR-003-peer-discovery-session-key.md) and [ADR-032](./ADR-032-unified-proxy-trust-boundary-and-session-isolation.md)).
 
 ## Consequences
 

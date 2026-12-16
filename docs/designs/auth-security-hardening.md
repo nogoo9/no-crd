@@ -1,8 +1,8 @@
 # App-Layer Auth, Session, UI, Proxy Boundary, Issue #33, CodeQL, and OpenSSF Hardening
 
 *   **Author:** Eterna2
-*   **Status:** Proposed
-*   **Date:** 2026-12-11
+*   **Status:** Implemented (`v0.19.0` — see [ADR-031](../decisions/ADR-031-fail-closed-identity-validation-and-pod-guardrails.md) & [ADR-032](../decisions/ADR-032-unified-proxy-trust-boundary-and-session-isolation.md))
+*   **Date:** 2026-12-11 (Implemented 2026-12-16)
 
 --------------------------------------------------------------------------------
 
@@ -57,10 +57,10 @@ Codebase inspection and multi-lens review identified four interlocking groups of
 *   Upstream Bun runtime compatibility tracking (Issue `#3`).
 *   Synthetic hashing or lossy encoding of non-K8s-label-safe `userSub` claims into labels.
 
-## Open Questions
+## Open Questions (Resolved in `v0.19.0`)
 
-*   **Host k3d execution readiness:** Docker Desktop's Windows engine and WSL2 `Ubuntu` Docker integration were not active during brainstorming. They must be enabled before running the k3d E2E suite.
-*   **Legacy `nocr_sess` rollout window:** Confirm whether immediate invalidation of pre-upgrade `nocr_sess` cookies lacking `scopes` (forcing `nocr_refresh` or login) is acceptable during rolling upgrades, or whether any special transition behavior is expected.
+*   **Host k3d execution readiness:** Resolved — Docker Desktop + k3d (`nogoo-dev`) bootstrapped and full 3-replica k3d E2E suites verified passing.
+*   **Legacy `nocr_sess` rollout window:** Resolved — `verifySessionCookie()` (`src/k8s/session.ts`) strictly returns `null` when `payload.scopes` is missing or not an array, cleanly forcing `nocr_refresh` or login without silent fail-open bypass.
 
 ## Critical User Journeys (CUJs)
 
@@ -175,7 +175,7 @@ sequenceDiagram
 
 1.  **Separate Internal Listener (`src/config/server.ts`, `src/server/index.ts`, `src/k8s/session.ts`):**
     *   Add `internalPort` (`INTERNAL_PORT`, default `3001`, CLI `--internal-port`) to `serverSchema`. Remove `/internal/session-key` from `createFastifyApp()` on `PORT`.
-    *   Add `createInternalApp(deps)` hosting only `GET /internal/session-key`. In `startHttpServer()`, resolve env and K8s Secret steps first; start the internal HTTP listener on `HOST:INTERNAL_PORT` **only** when neither env nor K8s Secret resolved the session key, and bind it as soon as the leader generates its key (before public readiness) so concurrently booting followers converge without `ECONNREFUSED`. `handleWebRequest()` and `stdio` mode never bind `INTERNAL_PORT`. `resetMcpServer()` and `SIGTERM` close both public and internal servers.
+    *   Add `createInternalApp(deps)` hosting only `GET /internal/session-key`. In `startHttpServer()`, `createFastifyApp()` binds public `PORT` first (so `/healthz` actively serves `503` while readiness is pending), then resolves env/Secret in the background and falls back to `resolveSessionSecretWithPeers()` + `createInternalApp()` on `HOST:INTERNAL_PORT` inside `onKeyReady`. `handleWebRequest()` and `stdio` mode never bind `INTERNAL_PORT`. `resetMcpServer()` and `SIGTERM` close both public and internal servers.
 2.  **Three-Layer Peer Verification & Pod-Label Hardening:**
     *   `GET /internal/session-key` rejects any request containing proxy headers (`x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `x-real-ip`, `forwarded`, `via`), compares `X-Nogoo9-Internal` against the deployment namespace via `crypto.timingSafeEqual`, normalizes `request.raw.socket.remoteAddress` (stripping `::ffff:`), and verifies membership in active non-workspace sibling pod IPs (`listNamespacedPod` with derived `app=<label>`, cached briefly and refreshed on miss).
     *   Both `resolveSessionSecret()` leader/peer selection and the internal endpoint allowlist filter out pods carrying `nogoo9/type=workspace` or `nogoo9/managed-by=nogoo9-spawner`.
@@ -282,6 +282,8 @@ sequenceDiagram
 
 ## Detailed Implementation Plan
 
+    *   **Key Implementation Modules (`v0.19.0`):** Shared MCP guardrails in `src/mcp/shared.ts` (`resolveActiveJwt`, `assertNoReservedPodAnnotations`, `assertSafeNonAdminPodPatch`, template guards), extracted UI hooks in `src/ui/hooks/useOidcAuth.ts` and `src/ui/hooks/useMcpClient.ts`, and background upgrade reconciliation in `src/mcp/spawner/upgrade-reconciler.ts`.
+
 ### Target Scope & File Boundary (Write Allowlist)
 
 Only the repository-root-relative files listed below may be created or modified during implementation. Unlisted files—including `docs/deploy/rbac-permissions.md`, `docs/deploy/workspace-customization.md`, `docs/.vitepress/config.ts`, and MCP Zod `inputSchema` definitions in `src/mcp/spawner/index.ts`—remain unmodified (`jwtPayload` stays optional in Zod tool schemas for wire compatibility while handlers ignore caller values).
@@ -321,7 +323,7 @@ Only the repository-root-relative files listed below may be created or modified 
 *   **Proposed Changes:**
     *   `computeTokenCookieTtl(jwtPayload)`: return `config.auth.tokenCookieTtlSeconds` if `typeof jwtPayload.exp !== "number" || !Number.isFinite(jwtPayload.exp)`; return `0` if `jwtPayload.exp - now <= 0`; otherwise return `Math.min(Math.floor(jwtPayload.exp - now), config.auth.tokenCookieTtlSeconds)`.
     *   `computeRefreshCookieTtl(refreshExpiresIn)`: return `config.auth.refreshCookieTtlSeconds` if `typeof refreshExpiresIn !== "number" || !Number.isFinite(refreshExpiresIn) || refreshExpiresIn <= 0` (handling Keycloak `offline_access` `0`); otherwise return `Math.min(Math.floor(refreshExpiresIn), config.auth.refreshCookieTtlSeconds)`.
-    *   Export `resolveCookieSecure(request): boolean` self-contained inside `src/auth/cookies.ts` (with zero imports from `src/server/helpers.ts`): returns `false` when `config.auth.cookieSecure === "false"`, `true` when `"true"`, and under `"auto"` returns `true` if `Boolean(config.tls.cert)`, or `request?.protocol === "https"`, or `Boolean((request?.server as { initialConfig?: { trustProxy?: unknown } } | undefined)?.initialConfig?.trustProxy)` and the first trimmed lowercase comma-separated token of `request?.headers?.["x-forwarded-proto"]` equals `"https"`.
+    *   Export `resolveCookieSecure(request): boolean` in `src/auth/cookies.ts` (delegating IP/CIDR trust checks to `isFastifyResolvedRequest()` and `isTrustedProxyRequest()` with `net.BlockList` support): returns `false` when `config.auth.cookieSecure === "false"`, `true` when `"true"`, and under `"auto"` trusts TLS certs, verified Fastify HTTPS requests, or `x-forwarded-proto` from trusted proxy IPs matching `TRUST_PROXY`.
     *   Export `formatCookie(name: string, value: string, options: { path?: string; maxAge?: number; httpOnly?: boolean; sameSite?: "Lax" | "Strict" | "None"; expires?: string }, isSecure: boolean): string` and `formatClearCookie(name: string, path: string, isSecure: boolean): string` (`Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`).
     *   Export `appendSetCookie(reply, cookies: string | string[]): void`: read existing `reply.getHeader("set-cookie")` values, preserve distinct gateway and upstream workspace cookies, and deduplicate entries sharing both cookie `name` and `Path` attribute (keeping the newest header) to prevent `Set-Cookie` overwrites.
 
@@ -344,7 +346,7 @@ Only the repository-root-relative files listed below may be created or modified 
         *   When using RFC 7662 introspection (`5,000 ms` timeout): require `data?.active === true` and validate `exp` (when present in introspection response or token), `nbf` (when present), `iss` (when configured), and `aud` (when resolved).
         *   When `JWT_VERIFICATION_REQUIRED=false`: validate `exp` (when present, rejecting `exp <= now` including `exp === 0`), `nbf` (when present), `iss` (when configured), and `aud` (when resolved).
     *   Update `hasRequiredRole()` to delegate role extraction to `extractUserRoles(jwtPayload, jsonPathExpr)` (enforcing `eval: false`, default-only `$.roles` fallback, and `[SESSION_CLAIMS_SYMBOL]`, while preserving the `extractAdminRole` bypass and `config.auth.defaultRole` fallback when extracted roles are empty).
-    *   Update `extractAdminRole()` to split role strings with `/[\s,]+/` and read configured paths via `extractUserRoles()`; make `hasRequiredScope()` fail closed via `extractUserScopes()` (retaining the fourth parameter as `@deprecated _strict?: boolean`); re-throw `InvalidUserIdentityError` in `verifyAccessOrThrow()` (`catch` at line 638) and in both `catch` blocks of `isAdminUser()` (lines 719 and 726).
+    *   Update `extractAdminRole()` to split role strings with `/[\s,]+/` and read configured paths via `extractUserRoles()`; make `hasRequiredScope()` fail closed via `extractUserScopes()` (retaining active `strict = false` 4th parameter for `scope:<x>` exact-match checks); re-throw `InvalidUserIdentityError` in `verifyAccessOrThrow()` and `isAdminUser()`.
 
 #### 1.7 Phase 1 Unit Tests — `src/auth/cookies.test.ts` (Create), `src/auth/jwt-parser.test.ts` (Create), `src/k8s/auth.test.ts` (Modify)
 *   **Test Matrix:**
@@ -380,7 +382,7 @@ Only the repository-root-relative files listed below may be created or modified 
 *   **Type / Scope:** Server Utilities, Fastify Server / Internal Listener, & CLI Entrypoint
 *   **Proposed Changes:**
     *   `src/server/helpers.ts`:
-        *   Update `getRequestHostAndProto(request)` to check `Boolean((request.server as { initialConfig?: { trustProxy?: unknown } } | undefined)?.initialConfig?.trustProxy)`; trust `x-forwarded-host` / `x-forwarded-proto` (taking the first trimmed comma-separated value) only when active, otherwise use `request.headers.host` and `request.protocol` (`ws`→`http`, `wss`→`https`).
+        *   Update `getRequestHostAndProto(request)` (`src/server/helpers.ts`) to trust `x-forwarded-host` / `x-forwarded-proto` only for Fastify-resolved trusted proxies (`isFastifyResolvedRequest`) or `net.BlockList`-verified `TRUST_PROXY` client IPs (`isTrustedProxyRequest`).
         *   Extract `buildOAuthProtectedResourceMetadata(request, resourcePathSuffix: string)` for shared use by `src/server/index.ts` and `src/server/routes/mcp.ts`.
         *   In `getCorsHeaders()`, log a one-time LogTape warning and omit `Access-Control-Allow-Credentials` when `config.cors.origin === "*"` and `config.cors.credentials === true`.
         *   Enforce `path.relative` / `resolvedBaseDir + path.sep` directory containment in `readThemeCssFile()`.
@@ -389,7 +391,7 @@ Only the repository-root-relative files listed below may be created or modified 
         *   Extend `createFastifyApp(options?: { cert?: string; key?: string; ca?: string; trustProxy?: TrustProxyConfig; skipSessionKeyResolution?: boolean })` to preserve TLS options, wire Fastify `trustProxy: options?.trustProxy ?? config.server.trustProxy` (`{ trustProxy: "loopback" }` in `handleWebRequest()`), key `@fastify/rate-limit` on `request.ip`, and pass `config.server.internalPort` instead of `3000` (at line 234) when `skipSessionKeyResolution` is not set.
         *   Remove `/internal/session-key` from `createFastifyApp()`, keep root `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/*` calling `buildOAuthProtectedResourceMetadata()`, and make `/docs/` traversal checks case-insensitive (`toLowerCase()`).
         *   Add `async createInternalApp(deps)` hosting only `GET /internal/session-key` and awaiting `@fastify/rate-limit` (`max: config.server.rateLimitMax, timeWindow: config.server.rateLimitWindow`): return `403` when `Forwarded`/`X-Forwarded-*`/`Via`/`X-Real-IP` headers exist, `X-Nogoo9-Internal` fails `crypto.timingSafeEqual` against the deployment namespace, or normalized `socket.remoteAddress` (stripping `::ffff:`) is absent from `getActiveSiblingPodIps()`; return `503` when `!getSessionKey()`, `coreApi === null`, or the Kubernetes pod query fails.
-        *   In `startHttpServer()`, call `resolveSessionSecretFromEnvOrStore()` first; only if it returns `null`, call ``resolveSessionSecretWithPeers(..., async () => { globalInternalApp = await createInternalApp({ getK8sContext }); await globalInternalApp.listen({ port: config.server.internalPort, host: HOST }); })`` before calling `createFastifyApp({ ..., skipSessionKeyResolution: true })` and listening on `PORT`. Close both public and internal servers in `resetMcpServer()` and the `SIGTERM` handler.
+        *   In `startHttpServer()`, bind `PORT` immediately (`skipSessionKeyResolution: true` so `/healthz` returns `503` until ready per ADR-022), then asynchronously run `resolveSessionSecretFromEnvOrStore()` and—only if `null`—`resolveSessionSecretWithPeers(..., async () => { globalInternalApp = await createInternalApp({ getK8sContext }); await globalInternalApp.listen({ port: config.server.internalPort, host: HOST }); })`. Close both public and internal servers in `resetMcpServer()` and the `SIGTERM` handler.
     *   `src/cli.ts`: Print `INTERNAL_PORT` and `TRUST_PROXY` settings in the startup configuration log block (`--internal-port` and `--trust-proxy` auto-register from `serverSchema`).
 
 #### 2.4 Phase 2 Unit Tests — `src/k8s/session.test.ts`, `src/k8s/local-templates.test.ts`, & `src/server/helpers.test.ts` (Modify)
@@ -437,7 +439,7 @@ Only the repository-root-relative files listed below may be created or modified 
 *   **Proposed Changes:**
     *   Re-export `WORKSPACE_ID_REGEX` from `~/auth/index.js`.
     *   Export `normalizeSubpath(rawUrlPath: string, stripPrefix: string): { ok: true; subpath: string } | { ok: false; status: 400 | 403; error: string }`: reject `[\r\n\0]` or malformed percent-encoding (`URIError`) with `400`; reject un-decoded `..`, `%2e`/`%2f`/`%5c`, double-encoded `%252e`/`%252f`/`%255c`, or post-decode `..` segments with `403`; normalize via `path.posix.normalize` and preserve a single trailing `/` when present.
-    *   Export `authorizeAndResolveWorkspaceProxy(input: { k8sContext; namespace; workspaceId; rawPath; method; jwtPayload; rawToken; usedSessionCookie; basePrefix; attemptRefresh?: () => Promise<ProxyRefreshAttemptResult | null> }): Promise<ProxyResolutionResult>`: validate `WORKSPACE_ID_REGEX`, normalize subpath, fetch active workspace Pod, enforce `auth-require-token="true"` (invoking `attemptRefresh` on HTTP when `!rawToken`, or rejecting WS upgrades with `401`), evaluate `AUTH_ADMIN_USERS`, ownership, visibility ACLs, and `nogoo9/api.<name>.path`/`.method` rules.
+    *   Export `authorizeAndResolveWorkspaceProxy(...)`: validate `WORKSPACE_ID_REGEX`, normalize subpath, fetch active workspace Pod, enforce `auth-require-token="true"` (invoking `attemptRefresh` on both HTTP and WS upgrades when `!rawToken`, injecting updated `Set-Cookie` headers into WS `101`/rejection responses), force `private` visibility on `/_auth/*`, evaluate `AUTH_ADMIN_USERS`, ownership, visibility ACLs, and `nogoo9/api.<name>.path`/`.method` rules.
     *   Export `buildSanitizedUpstreamHeaders(input: { incomingHeaders; annotations; jwtPayload; rawToken; isAdmin? }): Record<string, string>`: strip `host`, `x-user-sub`, `x-user-roles`, `x-workspace-jwt`, `x-forwarded-user`, `x-forwarded-email`; remove `nocr_sess`, `nocr_refresh`, `nocr_token` from `cookie` (deleting `cookie` if empty); strip inbound `authorization` on session-only requests when `!rawToken`; inject verified headers and `authorization` per workspace mode.
     *   Delegate `buildUpstreamAuthHeaders()` in `src/server/proxy-auth-common.ts` to `buildSanitizedUpstreamHeaders()` and `extractUserIdentity()`.
 
@@ -455,8 +457,8 @@ Only the repository-root-relative files listed below may be created or modified 
 #### 4.3 `src/server/routes/proxy.ts` & `src/server/ws-proxy.ts` (Modify)
 *   **Type / Scope:** HTTP & WebSocket Workspace Reverse Proxies
 *   **Proposed Changes:**
-    *   In `src/server/routes/proxy.ts`: enforce rate limiting on `/route/:workspaceId` via ``preHandler: [api.rateLimit({ max: config.server.rateLimitMax, timeWindow: config.server.rateLimitWindow }), proxyPreHandler]``; call `buildSanitizedUpstreamHeaders()` inside `rewriteHeaders`; use `appendSetCookie()` + `formatCookie()` in `onResponse` (omitting `nocr_token` when `computeTokenCookieTtl() <= 0` and clearing if expired); remove unused `wsServerOptions` and `wsClientOptions`; replace the `frame-ancestors` regex with linear-time CSP directive parsing.
-    *   In `src/server/ws-proxy.ts`: validate `request.url` and outbound/inbound headers against `\r`/`\n`; call `authorizeAndResolveWorkspaceProxy()` and `buildSanitizedUpstreamHeaders()` (unifying `WORKSPACE_ID_REGEX`, `normalizeSubpath()`, `nocr_sess` support, `AUTH_ADMIN_USERS`, `AUTH_ROLES_JSONPATH`, `api.method`, visibility ACLs, and header/cookie scrubbing); return `HTTP/1.1 401 Unauthorized` when `auth-require-token="true"` lacks a raw token; redact `Authorization`, `x-workspace-jwt`, and `Cookie` from INFO logs; return `401`/`403` HTTP status responses on rejection.
+    *   In `src/server/routes/proxy.ts`: enforce rate limiting on `/route/:workspaceId`, strip upstream `Set-Cookie` headers targeting `nocr_*` (`captureGatewayCookiesHook` + response filtering to block cookie tossing), call `buildSanitizedUpstreamHeaders()`, emit/clear cookies via `appendSetCookie()` + `formatCookie()`, and parse `frame-ancestors` safely.
+    *   In `src/server/ws-proxy.ts`: validate `request.url` and headers against `\r`/`\n`; call `authorizeAndResolveWorkspaceProxy()` (supporting `nocr_sess` + singleflight `nocr_refresh` with `Set-Cookie` emission on `101` handshake) and `buildSanitizedUpstreamHeaders()`; redact sensitive headers from logs and return `401`/`403` HTTP status responses on rejection.
 
 #### 4.4 `src/server/routes/proxy-auth.ts`, `src/server/routes/mcp.ts`, `src/server/routes/static.ts`, & `src/server/routes/themes.ts` (Modify)
 *   **Type / Scope:** Workspace Auth, Session Lifecycle, & Static/Theme HTTP Routes
@@ -464,11 +466,11 @@ Only the repository-root-relative files listed below may be created or modified 
     *   `src/server/routes/proxy-auth.ts`:
         *   `_auth/token`: read verified `request.jwtPayload` and extract claims via `extractUserRoles()` and `extractUserScopes()` (exposing `scopes` in `session`).
         *   `_auth/authorize`: validate `response_mode` (`"query"` | `"fragment"`, returning `400` otherwise), reject backslashes and ASCII control characters in `redirect_uri`, use `getRequestHostAndProto(request)` instead of raw `x-forwarded-proto`, enforce boundary-safe prefix matching (``url.pathname === prefix || url.pathname.startsWith(`${prefix}/`)`` where ``prefix = `${basePrefix}/route/${workspaceId}` ``), and return `401` when raw `token` is missing.
-        *   `POST /route/:workspaceId/_auth/refresh`: validate `WORKSPACE_ID_REGEX` (`400`), require `config.auth.enabled === true` (`400`), extract and decrypt `nocr_refresh` *first* (`401` if missing/corrupt), resolve the workspace Pod (`404` if missing) and verify `token-api` mode (`403` if disabled), run `performTokenRefresh()`, verify workspace visibility/ownership + `requireRouteAuth` on the refreshed identity (`403` without emitting rotated cookies on failure), pass `config.auth.scopeJsonPath` to `createSessionCookie()`, emit merged `Set-Cookie` headers (omitting or clearing `nocr_token` when `computeTokenCookieTtl(result.jwtPayload) <= 0`) + `x-refreshed-token` via `appendSetCookie()`/`formatCookie()`, and return generic `401` messages on refresh failure.
+        *   `POST /route/:workspaceId/_auth/refresh`: validate `WORKSPACE_ID_REGEX` (`400`), require `config.auth.enabled === true` (`400`), extract and decrypt `nocr_refresh` (`401` if missing/corrupt), verify workspace Pod (`404`) + `token-api` mode (`403`) + pre-existing `preJwtPayload` visibility/ownership *before* invoking `performTokenRefresh()`, return `503` (preserving `nocr_refresh`) on transient IdP outages, retain rotated `nocr_sess` + `nocr_refresh` cookies even if post-refresh checks return `403` so single-use refresh tokens are not burned, pass `config.auth.scopeJsonPath` to `createSessionCookie()`, and emit merged `Set-Cookie` + `x-refreshed-token`.
     *   `src/server/routes/mcp.ts`:
         *   Register `GET /.well-known/oauth-protected-resource` only when `getBasePrefix() !== ""`, calling `buildOAuthProtectedResourceMetadata()`.
-        *   Migrate `setRefreshHandler` (`POST /auth/set-refresh` and `POST /mcp/auth/set-refresh`) from raw `reply.header("Set-Cookie", ...)` to `appendSetCookie(reply, formatCookie("nocr_refresh", encrypted, { path: "/", httpOnly: true, sameSite: "Lax", maxAge: refreshTtl }, resolveCookieSecure(request)))`.
-        *   Return `405 Method Not Allowed` with `Allow: POST` on `GET /logout` and `GET /mcp/logout`; on `POST /logout` and `POST /mcp/logout`, query workspace pods only when `config.auth.enabled === true` and `request.jwtPayload` is authenticated, filtering with `nogoo9/user-sub=${userSub}` unless `isAdminUser(request.jwtPayload)` is `true` (catching `InvalidUserIdentityError` and treating `isAdmin` as `false`), and clear all cookies via `appendSetCookie()` and `formatClearCookie()`.
+        *   Migrate `setRefreshHandler` (`POST /auth/set-refresh` and `POST /mcp/auth/set-refresh`) to `appendSetCookie(reply, formatCookie("nocr_refresh", encrypted, { path: `${basePrefix}/`, httpOnly: true, sameSite: "Lax", maxAge: refreshTtl }, resolveCookieSecure(request)))`.
+        *   Return `405 Method Not Allowed` with `Allow: POST` on `GET /logout` and `GET /mcp/logout`; on `POST /logout` and `POST /mcp/logout`, query user workspace pods strictly with `nogoo9/type=workspace,nogoo9/user-sub=${userSub}` when `config.auth.enabled && request.jwtPayload` and clear `nocr_sess`/`nocr_refresh` (`Path=${basePrefix}/`) + `nocr_token` (`Path=/` and `Path=${basePrefix}/route/${id}/`).
         *   Apply explicit route-level `config.rateLimit` options across `/mcp`, `/mcp/`, `/mcp/mcp`, `/logout`, `/mcp/logout`, `/auth/set-refresh`, `/mcp/auth/set-refresh`, `/permissions`, and `/mcp/permissions`; sanitize `permissionsHandler` `500` error output via LogTape + generic error body.
     *   `src/server/routes/static.ts` & `src/server/routes/themes.ts` (CodeQL `#5`, `#36`, `#46`): log caught errors via LogTape and return generic `"Internal Server Error"` `500` responses without stack or message exposure.
 
@@ -534,10 +536,10 @@ Only the repository-root-relative files listed below may be created or modified 
 *   **Proposed Changes:**
     *   Set top-level `permissions: {}` in `.github/workflows/publish.yml` and `permissions: { contents: read }` in `.github/workflows/ci.yml` and `.github/workflows/docs.yml` (keeping explicit job-level permissions).
     *   Add `--frozen-lockfile` to `bun install` in `Dockerfile`, `.github/workflows/ci.yml`, `.github/workflows/docs.yml`, and `.github/workflows/publish.yml`.
-    *   Pin `actionlint` `v1.7.7` (`actionlint_1.7.7_linux_amd64.tar.gz` verified against official `actionlint_1.7.7_checksums.txt`) and `zizmor` (`pipx install zizmor==1.5.2`) in `.github/workflows/gha-security.yml`; pin `mcp-publisher` `v1.0.0` (`v1.0.0` release tarball verified against `sha256sum`) in `.github/workflows/publish.yml`.
-    *   Pin base images in `Dockerfile` (`oven/bun:1.2.15-alpine` and `node:20-alpine`) and `Dockerfile.agent` (`alpine:3.21`) to exact multi-arch `@sha256:` digests resolved via `docker buildx imagetools inspect` during Phase 6; in `Dockerfile.agent`, remove the remote `curl` download at line 10 and copy `scripts/mock-cli.sh` directly to `/usr/local/bin/antigravity` with `chmod +x`.
-    *   Create `.github/dependabot.yml` (`version: 2`) with weekly update schedules for `npm`, `docker`, and `github-actions` on directory `"/"`.
-    *   Update `SECURITY.md` supported versions (`0.18.x`) and GitHub Security Advisory reporting links.
+    *   Pin `actionlint` `v1.7.7` (SHA-256 verified) and `zizmor` (`pipx install zizmor==1.33.1`) in `.github/workflows/gha-security.yml`; pin `mcp-publisher` `v1.0.0` (SHA-256 verified) in `.github/workflows/publish.yml`.
+    *   Pin base images in `Dockerfile` and `Dockerfile.agent` (`alpine` / `bun` / `node`) to exact `@sha256:` digests; copy `scripts/mock-cli.sh` in `Dockerfile.agent`.
+    *   Create `.github/dependabot.yml` (`version: 2`, weekly schedules with 7-day cooldowns for `npm`, `docker`, and `github-actions`).
+    *   Update `SECURITY.md` supported versions (`0.19.x`) and GitHub Security Advisory reporting links.
 
 #### 6.3 `docs/deploy/{sso-identity,architecture,configuration}.md`, `docs/decisions/ADR-{002,003,011,016,019,023}-*.md`, & `README.md` (Modify)
 *   **Type / Scope:** Documentation & ADRs

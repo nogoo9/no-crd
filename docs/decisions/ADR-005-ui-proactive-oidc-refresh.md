@@ -17,18 +17,18 @@ When `AUTH_ENABLED=true`, the embedded UI obtains an OIDC access token via the P
 The stateless session cookie (ADR-002) needs to cover all endpoints — not just proxy workspace routes — so that direct MCP API calls survive token expiry.
 
 ## Decision
-Scope the `nocr_sess` session cookie to `Path=/` (root). The server's global `preHandler` auth hook checks `nocr_sess` before falling back to JWT verification, and mints a root-scoped `nocr_sess` on any successful JWT authentication.
+Scope the `nocr_sess` session cookie to `Path=${basePrefix}/` (`/` when `BASE_URL` is empty), with `; Secure` controlled by `AUTH_COOKIE_SECURE` (`auto` | `true` | `false`). The server's `preHandler` checks `nocr_sess` immediately when no `Bearer`, `?token=`, or `nocr_token` credential is provided (and as fallback on expired `nocr_token`), minting `nocr_sess` on any successful JWT verification.
 
 ### How it works
 1. User authenticates via OIDC → UI sends `Bearer` token → server verifies JWT
-2. On successful JWT verification, the server mints `nocr_sess` with `Path=/` and `HttpOnly`
-3. On subsequent requests, if no `Bearer` token is present, the server checks `nocr_sess`
+2. On successful JWT verification, the server mints `nocr_sess` with `Path=${basePrefix}/` and `HttpOnly`
+3. On subsequent requests, if no `Bearer`, `?token=`, or `nocr_token` credential is present, the server checks `nocr_sess`
 4. Valid session cookie → claims extracted → request proceeds without OIDC round-trip
 5. Cookie uses sliding window (default 30 min, configurable via `PROXY_SESSION_TTL`)
 
 ### Security properties
 - **HttpOnly**: Cookie is invisible to JavaScript — immune to XSS token theft
-- **No sensitive tokens in localStorage**: Only the short-lived access token (which is already stored for initial auth) and id_token remain in `localStorage`. No `refresh_token` is stored client-side.
+- **No sensitive tokens in `localStorage`**: Only the short-lived access token (and optional `id_token`) remain in `localStorage`. When a refresh token is issued by the IdP, the UI forwards it to `POST ${basePath}/auth/set-refresh` so it is encrypted with AES-256-GCM and stored strictly inside the HttpOnly `nocr_refresh` cookie (never in `localStorage`).
 - **SameSite=Lax**: Protects against CSRF on state-changing requests
 - **HMAC-signed**: Cannot be forged without the server's signing key
 
@@ -56,8 +56,8 @@ Scope the `nocr_sess` session cookie to `Path=/` (root). The server's global `pr
 - Rejected: Poor user experience
 
 ## Consequences
-- All endpoints (MCP, proxy, permissions, themes) accept `nocr_sess` as an authentication mechanism
-- No `refresh_token` is stored anywhere in the browser
-- Session lifetime is controlled server-side (sliding window via `PROXY_SESSION_TTL`)
-- The cookie is automatically sent by the browser on all same-origin requests — no special client-side code needed
-- The UI code is simple — no refresh timers, no token rotation logic
+- All authenticated gateway and proxy endpoints (`/mcp`, `/permissions`, `/route/*`, `/auth/set-refresh`) accept `nocr_sess` (except `nogoo9/auth-require-token="true"` workspaces, which require a raw JWT or valid `nocr_refresh`); theme routes (`/api/themes*`) are public/unauthenticated
+- Refresh tokens are never kept in `localStorage` — when present, they are stored strictly inside the AES-256-GCM encrypted HttpOnly `nocr_refresh` cookie (`POST ${basePath}/auth/set-refresh`, see [ADR-013](./ADR-013-workspace-app-authorization.md) and [ADR-023](./ADR-023-refresh-token-lifecycle-and-rotation-safety.md))
+- Session lifetime is controlled server-side (sliding window via `PROXY_SESSION_TTL`, `Path=${basePrefix}/`)
+- The cookie is automatically sent by the browser on all same-origin requests under `${basePrefix}/`
+- UI token expiry is monitored cleanly by `useOidcAuth` (`src/ui/hooks/useOidcAuth.ts`, 10s interval for warning/auto-relogin) and rotated tokens received via `x-refreshed-token` are synced in `src/ui/fallback.ts`

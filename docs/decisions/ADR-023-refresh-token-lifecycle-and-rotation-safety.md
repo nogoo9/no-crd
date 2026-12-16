@@ -8,7 +8,7 @@ Accepted
 
 ## Context
 
-We use OIDC/OAuth authentication for users, storing the access token in a path-scoped cookie (`nocr_token`) and the encrypted refresh token in a root-scoped cookie (`nocr_refresh`). 
+We use OIDC/OAuth authentication for users, storing the access token in a workspace-scoped cookie (`nocr_token`, `Path=${basePrefix}/route/${workspaceId}/`) and the encrypted refresh token in a gateway-scoped cookie (`nocr_refresh`, `Path=${basePrefix}/`). 
 
 Prior to this decision, the authentication flow suffered from three distinct issues:
 
@@ -20,14 +20,14 @@ Prior to this decision, the authentication flow suffered from three distinct iss
 
 Implement three cohesive updates to the session/cookie lifecycle:
 
-1. **Dynamic Cookie TTLs**:
-   - Extract the access token (`nocr_token`) Max-Age dynamically from the JWT `exp` claim. If unavailable or invalid, fall back to a configurable default (`PROXY_TOKEN_COOKIE_TTL`).
-   - Extract the refresh token (`nocr_refresh`) Max-Age dynamically from the IdP token response's `refresh_expires_in` claim. If unavailable, fall back to a configurable default (`PROXY_REFRESH_COOKIE_TTL`).
-2. **Stale Cookie Cleanup**:
-   - When token refresh fails, explicitly clear the `nocr_refresh` cookie in the response (`Max-Age=0` and an expired date). This terminates the futile loop and forces the client to re-authenticate cleanly.
+1. **Dynamic Cookie TTLs (Upper-Bound Clamped)**:
+   - Extract the access token (`nocr_token`) Max-Age dynamically from the JWT `exp` claim (`exp - now`, returning `0` if expired) clamped by `PROXY_TOKEN_COOKIE_TTL` via `Math.min(remaining, configuredMax)`, falling back to `PROXY_TOKEN_COOKIE_TTL` when `exp` is missing/non-finite (`computeTokenCookieTtl`).
+   - Extract the refresh token (`nocr_refresh`) Max-Age dynamically from the IdP token response's `refresh_expires_in` claim clamped by `PROXY_REFRESH_COOKIE_TTL` via `Math.min(refresh_expires_in, configuredMax)`, falling back to `PROXY_REFRESH_COOKIE_TTL` when missing or non-positive (`computeRefreshCookieTtl`).
+2. **Stale Cookie Cleanup (Definitive Rejection Only)**:
+   - Explicitly clear `nocr_refresh` (`Max-Age=0`) **only** on definitive IdP rejection (`OidcRefreshError.isDefinitiveRejection === true`: HTTP `400`/`401` or `invalid_grant`/`invalid_token`). Transient `5xx`/network/timeout outages preserve `nocr_refresh` so temporary IdP hiccups do not terminate active sessions (HTTP `_auth/refresh` returns `503`).
 3. **Singleflight Deduplication**:
-   - Wrap the OIDC refresh exchange in a singleflight pattern. Maintain a map of active refresh promises (`inflightRefreshes: Map<string, Promise<RefreshResult>>`) keyed by the decrypted refresh token.
-   - Concurrent refresh requests for the same token coalesce into a single promise, executing exactly one IdP token exchange. When the exchange completes, all waiting requests receive the same rotated credentials and matching cookies, avoiding rotation race conditions.
+   - Wrap the OIDC refresh exchange in a singleflight pattern (`src/server/auth-singleflight.ts`). Maintain active refresh promises keyed by the **SHA-256 hex digest** of the decrypted refresh token (`hashRefreshToken()`), paired with a 5-second post-settlement grace cache (`RECENT_REFRESH_GRACE_MS = 5000`).
+   - Concurrent or slightly staggered refresh requests for the same token coalesce onto one IdP exchange and share rotated credentials/cookies without burning single-use refresh tokens, while `validateTokenAudience()` executes **per caller** outside the shared promise.
 
 ## Alternatives Considered
 

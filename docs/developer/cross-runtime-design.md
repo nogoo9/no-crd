@@ -1,6 +1,6 @@
 # Isomorphic Cross-Runtime Design
 
-`@nogoo9/no-crd` is designed from the ground up to be fully isomorphic, running seamlessly under **Node.js**, **Bun**, and **Deno** without runtime-specific crashes. This guide outlines how the client and server architecture abstracts differences in TLS certificate bindings and socket upgrades.
+`@nogoo9/no-crd` is designed from the ground up to run across **Node.js**, **Bun**, and **Deno**, abstracting runtime differences in TLS certificate bindings, `Buffer` polyfills, module aliases (`deno.json`), and raw HTTP socket upgrades.
 
 ---
 
@@ -12,14 +12,14 @@ Because **Bun** and **Deno** ignore standard Node `https.Agent` objects when exe
 
 ### Our Solution: `BunDenoHttpLibrary`
 
-In [src/k8s/client.ts](file:///home/eterna2/github/nogoo9-no-crd/src/k8s/client.ts), we inject a custom isomorphic HTTP request driver that wraps all outgoing Kubernetes API calls:
+In [`src/k8s/client.ts`](https://github.com/nogoo9/no-crd/blob/main/src/k8s/client.ts), we inject a custom isomorphic HTTP driver (paired with [`src/polyfill.ts`](https://github.com/nogoo9/no-crd/blob/main/src/polyfill.ts) and [`deno.json`](https://github.com/nogoo9/no-crd/blob/main/deno.json)) that wraps outgoing Kubernetes API calls into `@kubernetes/client-node`'s expected `ResponseContext` Observable:
 
 ```typescript
 export class BunDenoHttpLibrary {
   private fallback = new IsomorphicFetchHttpLibrary();
   constructor(private kc: k8s.KubeConfig) {}
 
-  send(request: any) {
+  send(request: RequestContext): Observable<ResponseContext> {
     const isBun = typeof Bun !== "undefined";
     const isDeno = typeof (globalThis as any).Deno !== "undefined";
 
@@ -34,63 +34,85 @@ export class BunDenoHttpLibrary {
     const headers = request.getHeaders();
     const signal = request.getSignal();
 
-    // Extract TLS credentials from the Node Agent configured by @kubernetes/client-node
+    // Extract TLS credentials from the Agent configured by @kubernetes/client-node
     const agent = request.getAgent();
     const agentOpts = agent?.options || {};
     const cert = agentOpts.cert ? agentOpts.cert.toString("utf8") : undefined;
     const key = agentOpts.key ? agentOpts.key.toString("utf8") : undefined;
     const ca = agentOpts.ca ? agentOpts.ca.toString("utf8") : undefined;
 
+    let fetchPromise: Promise<Response>;
+    let denoClient: any = null;
+
     if (isBun) {
-      // Propagate certs directly into Bun's native fetch TLS options
       const tls: any = {};
       if (cert) tls.cert = cert;
       if (key) tls.key = key;
       if (ca) tls.ca = ca;
-      if (agentOpts.rejectUnauthorized === false) {
+      if (
+        !config.tls.rejectUnauthorized ||
+        agentOpts.rejectUnauthorized === false ||
+        this.kc.getCurrentCluster()?.skipTLSVerify
+      ) {
         tls.rejectUnauthorized = false;
       }
 
-      return globalThis.fetch(url, { method, body, headers, signal, tls });
+      fetchPromise = globalThis.fetch(url, { method, body, headers, signal, tls } as any);
     } else {
-      // Deno: Instantiate a Deno.HttpClient configured with CA Certs
+      // Deno: Instantiate a Deno.HttpClient configured with client cert/key/CA
+      const options: any = { method, body, headers, signal };
       const clientOpts: any = {};
       if (cert) clientOpts.cert = cert;
       if (key) clientOpts.key = key;
       if (ca) clientOpts.caCerts = [ca];
 
-      let denoClient = null;
-      const options: any = { method, body, headers, signal };
       if (Object.keys(clientOpts).length > 0) {
-        denoClient = Deno.createHttpClient(clientOpts);
+        denoClient = (globalThis as any).Deno.createHttpClient(clientOpts);
         options.client = denoClient;
       }
 
-      return globalThis.fetch(url, options).finally(() => {
-        if (denoClient) denoClient.close();
-      });
+      fetchPromise = globalThis.fetch(url, options);
     }
+
+    const resultPromise = fetchPromise
+      .then(async (resp) => {
+        const respHeaders: Record<string, string> = {};
+        resp.headers.forEach((value, name) => {
+          respHeaders[name] = value;
+        });
+        const textData = await resp.text();
+        return new ResponseContext(resp.status, respHeaders, {
+          text: () => Promise.resolve(textData),
+          binary: () => Promise.resolve(Buffer.from(textData)),
+        } as any);
+      })
+      .finally(() => {
+        if (denoClient) {
+          try { denoClient.close(); } catch (_) {}
+        }
+      });
+
+    return from(resultPromise);
   }
 }
 ```
 
-This ensures that the client connection is fully secured without requiring insecure flags (like `--unsafely-ignore-certificate-errors`) inside your Kubernetes deployments.
+This ensures TLS client authentication and verification work cleanly without insecure flags inside Kubernetes deployments.
 
 ---
 
-## 🔌 Bun WebSocket Upgrade Limitations
+## 🔌 WebSocket Proxying & Cross-Runtime E2E Boundary (ADR-028 / ADR-029)
 
-When running the MCP server or proxy under **Bun** (versions before the fix in [oven-sh/bun#28871](https://github.com/oven-sh/bun/pull/28871) is fully integrated), WebSocket connection upgrades through Fastify or `node:http` drop data or close immediately.
+When running the HTTP server under **Bun** (prior to full resolution of [oven-sh/bun#28871](https://github.com/oven-sh/bun/pull/28871)), manual `101 Switching Protocols` writes inside `node:http` `upgrade` handlers drop upgraded TCP sockets (`1006`).
 
-### Root Cause
-Bun's native HTTP parser doesn't switch the socket into raw streaming mode in userland quickly enough when the `upgrade` event handler executes asynchronously. The native C++ HTTP parser keeps expecting subsequent payloads to be HTTP requests and rejects them.
-
-### Mitigation in the Server
-The WebSocket proxy in [src/server/ws-proxy.ts](file:///home/eterna2/github/nogoo9-no-crd/src/server/ws-proxy.ts) implements checks for runtime compatibility. If you need dynamic web terminal or GUI connection proxying to your workspaces in production, you **must** run the server using **Node.js**:
+### Implementation & Testing Architecture
+- **Raw Parser Detachment & Binary Piping (ADR-028)**: [`src/server/ws-proxy.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/ws-proxy.ts) detaches Node's HTTP parser (`socket.parser = null`) after `authorizeAndResolveWorkspaceProxy()`, pipes binary `Buffer` frames with backpressure control, and emits refreshed `Set-Cookie` headers directly on the `101` handshake.
+- **E2E Boundary (ADR-029)**: Real TCP WebSocket tests inside [`src/server/ws-e2e.test.ts`](https://github.com/nogoo9/no-crd/blob/main/src/server/ws-e2e.test.ts) use `test.skipIf(isBun)` transparently under `bun test`, while the standalone Node.js suite ([`scripts/test-e2e-ws-node.ts`](https://github.com/nogoo9/no-crd/blob/main/scripts/test-e2e-ws-node.ts), `WS-1` through `WS-6`) runs under `node --test` via `bun run test:e2e-ws`.
+- **Production Deployment**: If workspaces require WebSockets (`ttyd`, VNC, VS Code), run the server on **Node.js**:
 ```bash
 nocrd9 --runtime node --transport http --port 3000
 ```
-or via the container/node direct commands:
+or directly:
 ```bash
 node dist/server-entry.js
 ```

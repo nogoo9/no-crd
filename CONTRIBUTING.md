@@ -11,10 +11,10 @@ Run the environment setup workflow to verify all required tools:
 /setup-env
 
 # Manual check
-bun --version      # ≥ 1.3.11
+bun --version      # 1.3.x (pinned in .prototools)
 node --version     # ≥ 22.14.0
 moon --version     # ≥ 2.1.3
-deno --version     # ≥ 2.3.3
+deno --version     # 2.1.4 (pinned in .prototools)
 docker --version   # 20+
 kubectl version --client
 k3d --version
@@ -42,11 +42,13 @@ bun run test
 
 ```
 src/              → MCP server source (cross-runtime: Bun, Deno, Node.js)
-  config/         → Schema-driven configuration system
-  k8s/            → Kubernetes client, RBAC, pods, templates
+  auth/           → JWT parsing, K8s label-safe identity & cookie utilities
+  config/         → Schema-driven configuration & ANNOTATION_KEYS
+  k8s/            → Kubernetes client, RBAC, session crypto, pods, templates
   mcp/            → MCP tool implementations (pods, spawner, templates)
-  server/         → HTTP/HTTPS server, routing, auth, themes
-  ui/             → Embedded dashboard UI (MCP App)
+  server/         → Fastify HTTP/WS server, proxy kernel, auth, themes
+  test-utils/     → Behavioral FakeK8s, FakeOidc & McpTestHarness fixtures
+  ui/             → Embedded dashboard UI (React components & hooks)
 templates/        → Built-in pod template YAML files
 themes/           → Built-in CSS themes
 scripts/          → Build and documentation generation scripts
@@ -72,8 +74,11 @@ git checkout -b feat/your-feature
 All logic changes must start with a failing test. Tests are co-located as `*.test.ts` alongside their source files in `src/`.
 
 ```bash
-bun run test                            # Run all tests
-bun test src/mcp/spawner.test.ts        # Run a specific test file
+bun run test                                # Run unit tests
+moon run mcp:test                           # Run full unit suite (src/ + scripts/update-docs.test.ts)
+bun test src/mcp/spawner/lifecycle.test.ts  # Run a specific test file
+bun run test:e2e-ui                         # Embedded UI bundle E2E
+bun run test:e2e-ws                         # Node.js real-socket WebSocket E2E (WS-1..WS-6)
 ```
 
 ### 3. Implement
@@ -86,11 +91,12 @@ bun test src/mcp/spawner.test.ts        # Run a specific test file
 ### 4. Format and type-check
 
 ```bash
-bun run format     # Biome lint + auto-fix
+bun run format     # Biome check + auto-fix
+bun run lint       # Biome check + scripts/check-imports.ts path-alias invariant
 bun run typecheck  # TypeScript strict-mode check
 ```
 
-Both must pass with zero errors before any commit. These checks are also run automatically on `git commit` via the Husky `pre-commit` hook. **Do not use ESLint or Prettier.**
+All checks must pass with zero errors before any commit. Formatting (`nano-staged`) and `bun run typecheck` run automatically on `git commit` via the Husky `pre-commit` hook. **Do not use ESLint or Prettier.**
 
 ### 5. Commit
 
@@ -111,15 +117,16 @@ AI agents: use the `/commit` workflow which runs format, typecheck, safety revie
 
 ### 6. Pre-push checks
 
-Before pushing, all local gates must pass. These checks (formatting, typechecking, and unit tests) run automatically on `git push` via the Husky `pre-push` hook.
+Before pushing, all local gates must pass. On `git push`, the Husky `.husky/pre-push` hook runs `moon run mcp:test` (plus `zizmor .` when `.github/workflows/` changes):
 
 ```bash
-bun run format      # Biome lint + auto-fix
+bun run lint        # Biome + check-imports invariant
 bun run typecheck   # TypeScript compiler
-moon run mcp:test   # All unit tests
+moon run mcp:test   # All unit tests (src/ + scripts/update-docs.test.ts)
+bun run test:e2e-ws # Node.js WebSocket E2E suite
 ```
 
-AI agents: the `/test-local` workflow runs all of the above plus a Semgrep security scan.
+AI agents: the `/test-local` workflow runs the full local check suite, alongside `/security` for Semgrep SAST checks.
 
 ### 7. Push and PR
 
@@ -166,18 +173,24 @@ This project includes a comprehensive set of agent skills and workflows in `.age
 | `/commit` | Format → typecheck → safety review → conventional commit |
 | `/test-local` | Full local gate: format → typecheck → tests → Semgrep |
 | `/security` | Semgrep SAST scan on changed files |
+| `/zizmor` | Security scan of GitHub Actions workflows via zizmor |
 | `/gha-security` | Verify SHA-pinned GitHub Actions and run zizmor |
+| `/generate-deep-wiki` | Generate/update Deep Wiki pages from codebase boundaries |
+| `/audit-docs-accuracy` | Audit docs against code, schemas, and tests |
 | `/bump` | Semver version bump with CHANGELOG generation |
 | `/update-docs` | Regenerate dynamic documentation tables and build API docs |
+| `/setup-skills` | Install AI agent skills after cloning |
 | `/setup-env` | Verify all development tools and run smoke tests |
 
 ### Key Rules
 
 | Rule | Effect |
 |---|---|
-| `format` (always on) | Format + typecheck must pass after every code change |
-| `pre-push` (always on) | Full test-local gate before any `git push` |
+| `format` (always on) | Format + lint + typecheck must pass after every code change |
+| `pre-push` (always on) | Full test-local gate + Semgrep before any `git push` |
 | `code-design` (always on) | Think before coding; simplicity first; surgical changes |
+| `security` (always on) | Security scan & no unapproved security-control bypasses |
+| `mcp-client` (always on) | Enforces OIDC auth handshake sequencing in UI & MCP clients |
 | `commit` | Use `/commit` workflow for all git commits |
 | `gha-security` | Run `/gha-security` when modifying `.github/workflows/` |
 | `publishing` | Extra checks when modifying package config or releases |
@@ -211,10 +224,11 @@ All GitHub Actions workflow files must follow these rules:
 
 - **SHA-pinned actions** — Every `uses:` reference must be a full 40-character commit SHA with a version comment (e.g. `@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2`).
 - **Verify SHAs** — All SHAs must be verified against the GitHub API before committing.
-- **Least-privilege permissions** — Use `permissions: read-all` at the top level and grant specific writes only where needed.
+- **Least-privilege permissions** — Set restrictive top-level permissions (`permissions: contents: read` or `permissions: {}`; `scorecard.yml` uses `read-all`) and grant explicit write scopes only per job.
 - **No credential persistence** — All `actions/checkout` steps must set `persist-credentials: false`.
+- **Checksum & dependency pinning** — Binary downloads verify `sha256sum`, `zizmor` is pinned (`zizmor==1.33.1`), `bun install` uses `--frozen-lockfile`, and `.github/dependabot.yml` enforces 7-day cooldowns.
 
-Run `/gha-security` (or `pipx run zizmor .`) to validate.
+Run `/gha-security` (or `pipx run zizmor==1.33.1 .`) to validate.
 
 ## Documentation
 

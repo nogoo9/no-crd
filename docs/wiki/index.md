@@ -13,37 +13,42 @@ graph TD
         UI["Modular React Web Dashboard UI (src/ui/)"]
     end
 
-    subgraph Gateway & Proxy Layer
-        Fastify["Fastify Gateway (src/server/)"]
-        AuthModule["OIDC, Quotas & Singleflight Auth (src/server/auth*.ts)"]
-        SSEMgr["SSE Session Manager (src/server/sse.ts)"]
-        Proxy["Reverse Proxy & Header Injection (src/server/routes/proxy*.ts)"]
+    subgraph Public Gateway & Proxy Layer (PORT=3000)
+        Fastify["Public Fastify Gateway (src/server/index.ts)"]
+        AuthModule["OIDC, Cookies & Singleflight Auth (src/auth/, src/k8s/auth.ts, src/server/auth*.ts)"]
+        SSEMgr["MCP Session Manager (src/server/sse.ts)"]
+        Proxy["Unified HTTP & WS Proxy Kernel (src/server/proxy-common.ts, routes/proxy*.ts, ws-proxy.ts)"]
+    end
+
+    subgraph Internal Cluster Listener (INTERNAL_PORT=3001)
+        PeerDisc["Pod-Internal Session Key Endpoint (GET /internal/session-key)"]
     end
 
     subgraph Orchestration Layer
-        MCP["MCP Server Engine (src/mcp/)"]
-        Spawner["Zero-CRD Spawner & Auth Hooks (src/k8s/)"]
-        PeerDisc["Leaderless Peer Discovery (src/server/peer-discovery.ts)"]
+        MCP["MCP Server Engine & Shared Guardrails (src/mcp/server.ts, shared.ts)"]
+        Spawner["Zero-CRD Spawner & Upgrade Reconciler (src/mcp/spawner/, src/k8s/)"]
+        SessionCascade["5-Step Session Key Cascade (src/k8s/session.ts)"]
     end
 
     subgraph Kubernetes & External Services
         K8sAPI["Kubernetes API Server"]
         Keycloak["Keycloak OIDC IdP"]
-        Storage["MinIO / RustFS S3 Storage"]
+        Storage["S3 / PVC Storage"]
     end
 
-    Agent -->|HTTP/SSE or Stdio| Fastify
-    UI -->|OIDC PKCE & Session Cookie| Fastify
+    Agent -->|Streamable HTTP or Stdio| Fastify
+    UI -->|OIDC PKCE, Cookies & POST /logout| Fastify
     Fastify --> AuthModule
     AuthModule --> Keycloak
     Fastify --> SSEMgr
     Fastify --> MCP
     MCP --> Spawner
-    Spawner -->|Quota & Role Checks| K8sAPI
+    Spawner -->|Quota, Labels & Role/Scope Checks| K8sAPI
     Fastify --> Proxy
-    Proxy -->|Pod IP Direct Tunnel| Pod["Ephemeral Pod Container"]
-    PeerDisc --> K8sAPI
-    Pod -->|PreStop Log Sync| Storage
+    Proxy -->|Scrubbed Pod IP HTTP/WS Tunnel| Pod["Ephemeral Workspace Pod"]
+    SessionCascade --> K8sAPI
+    SessionCascade --> PeerDisc
+    Pod -->|PreStop Sync / PVC| Storage
 ```
 
 ---
@@ -52,10 +57,10 @@ graph TD
 
 | Section | Description | Key Topics |
 |---|---|---|
-| [**Architecture Overview**](./architecture-overview.md) | End-to-end component topology and system boundaries | Gateway design, zero-operator philosophy, request pathways, modular UI |
-| [**Zero-CRD Pod Lifecycle**](./zero-crd-pod-lifecycle.md) | Pod orchestration & upgrade state machines | Pod spec generation, annotations, PVC locking, concurrency limits (ADR-026), 1-by-1 vs bulk upgrades |
-| [**Auth & Security Model**](./auth-and-security-model.md) | OIDC authentication & cookie crypto | RFC 9728 metadata, AES-256-GCM cookies, singleflight refresh deduplication, template role/scope authorization (ADR-027) |
-| [**Routing Proxy & Tunneling**](./routing-proxy-and-tunneling.md) | Dynamic reverse proxying & auth modes | Header rewriting (`X-User-Sub`), WS piping, `token-api` / `inject-headers`, HTTP fallback transport |
-| [**Peer Discovery & HA**](./peer-discovery-and-ha.md) | Multi-replica secret negotiation | Leaderless startup, shared session keys, zero-database HA |
-| [**MCP Tool Engine & Schemas**](./mcp-tool-engine-and-schemas.md) | MCP protocol implementation | Transport adapters, tool registration, spawner & pod handler contracts, metadata extensions |
-| [**UI & MCP Client Integration**](./ui-and-mcp-client-integration.md) | Frontend web dashboard & client bridge | Modular React architecture (`src/ui/components/`), OIDC PKCE flow, handshake rules |
+| [**Architecture Overview**](./architecture-overview.md) | End-to-end component topology and system boundaries | Zero-CRD primitives, public vs `INTERNAL_PORT` trust boundaries, request pathways, modular UI hooks |
+| [**Zero-CRD Pod Lifecycle**](./zero-crd-pod-lifecycle.md) | Pod orchestration & upgrade state machines | Pod spec generation, annotations, PVC recreate vs side-by-side upgrades, concurrency limits (ADR-026), reconciliation |
+| [**Auth & Security Model**](./auth-and-security-model.md) | OIDC authentication & cookie crypto | RFC 9728 metadata, HMAC `nocr_sess` + AES-256-GCM `nocr_refresh`, TTL clamping, `AUTH_COOKIE_SECURE` / `TRUST_PROXY`, `POST /logout`, K8s-label `userSub`, pod/template guardrails |
+| [**Routing Proxy & Tunneling**](./routing-proxy-and-tunneling.md) | Dynamic reverse proxying & auth modes | `proxy-common.ts` kernel, header/cookie scrubbing, `X-User-Sub` / `X-Forwarded-User` injection, binary WS piping, `token-api` / `inject-headers` / `no-auth` |
+| [**Peer Discovery & HA**](./peer-discovery-and-ha.md) | Multi-replica secret negotiation | 5-step cascade, zero-Secrets-RBAC `INTERNAL_PORT` isolation, leader election, sibling IP allowlist, `/healthz` `503` readiness |
+| [**MCP Tool Engine & Schemas**](./mcp-tool-engine-and-schemas.md) | MCP protocol implementation | Transport adapters (`http`, `stdio`, `both`), all 24 tools, `AsyncLocalStorage` context (ADR-025), SSAR RBAC cache |
+| [**UI & MCP Client Integration**](./ui-and-mcp-client-integration.md) | Frontend web dashboard & client bridge | Modular UI (`src/ui/hooks/` & `components/`), OIDC PKCE + `POST /auth/set-refresh` flow, handshake rules |

@@ -51,6 +51,7 @@ Pod templates and inline specifications can declare special annotations that dir
 | `nogoo9/api.last_activity.refresh` | Annotation (Duration) | Explicitly configures the reload frequency for the reserved `last_activity` epoch timestamp API on the workspace dashboard card (e.g., `30s`, `1m`, `init`). |
 | `nogoo9/allowed-roles` | Annotation (Comma-separated) | Comma-separated list of user roles allowed to spawn workspaces from this template (e.g., `developer,lead-dev`). Admins always bypass role restrictions. |
 | `nogoo9/allowed-scopes` | Annotation (Comma-separated) | Comma-separated list of OAuth scopes allowed to spawn workspaces from this template (e.g., `nogoo9:write`). Admins always bypass scope restrictions. |
+| `nogoo9/last-upgrade-error` | Annotation (String) | Records the failure reason when a non-blocking workspace template upgrade fails or fast-fails (e.g., `ImagePullBackOff`), and is cleared once a subsequent upgrade completes. *(Available from v0.18.0)* |
 
 <!-- TEMPLATE_ANNOTATIONS_TABLE_END -->
 
@@ -98,7 +99,7 @@ Templates support **dynamic variable placeholders** that the spawner replaces at
 
 | Variable | Resolves To | Example Value |
 |---|---|---|
-| `${{user}}` | Authenticated user's OIDC `sub` claim, or `"guest"` if auth is disabled or no JWT is present | `john.doe@company.com` |
+| `${{user}}` | Authenticated user's K8s-label-safe `AUTH_SUB_JSONPATH` identity, or `"guest"` if auth is disabled | `john.doe` |
 | `${{workspace_id}}` | The workspace ID passed to `spawn_workspace` | `my-project-ws` |
 | `${{workspace}}` | Alias for `${{workspace_id}}` (identical behavior) | `my-project-ws` |
 
@@ -274,16 +275,16 @@ annotations:
 |---|---|---|
 | `private` | **Workspace owner only** | Personal workspace UI |
 | `internal` | **Any authenticated user** | Shared docs viewer |
-| `admin` | **Owner + users with admin scope AND admin role** | Admin dashboards |
-| `scope:<name>` | **Users with the specified OIDC scope** | `scope:analytics:read` |
-| `role:<name>` | **Users with the specified user role** | `role:data-engineer` |
-| `user1,user2,...` | **Owner + explicitly listed user subjects** | `alice@co.com,bob@co.com` |
+| `admin` | **Owner + admins (`admin` role AND scope, or in `AUTH_ADMIN_USERS`)** | Admin dashboards |
+| `scope:<name>` | **Users holding the exact OIDC scope (`strict = true`, no owner/admin bypass)** | `scope:analytics:read` |
+| `role:<name>` | **Users holding the exact user role (`strict = true`, no owner/admin/default bypass)** | `role:data-engineer` |
+| `user1,user2,...` | **Owner + explicitly listed K8s-label-safe subjects** | `alice,bob` |
 
 > [!IMPORTANT]
 > **Default visibility rules:**
-> - APIs named `stats` or `last_activity` automatically default to `admin` visibility
+> - APIs named `stats`, `last_activity`, or `last-activity` automatically default to `admin` visibility
 > - All other APIs default to `private` visibility
-> - You can always override the default by setting the `visibility` annotation explicitly
+> - Workspace `/_auth/token`, `/_auth/authorize`, and (unless `no-auth`) `/_auth/refresh` always enforce `private` owner-only visibility regardless of `api.*` annotations
 
 ### How Route Proxying Works
 
@@ -446,13 +447,13 @@ The Spawner processes the parameters and submits the following Pod to the Kubern
 apiVersion: v1
 kind: Pod
 metadata:
-  name: ws-anonymous-agent-session-45
+  name: ws-guest-agent-session-45
   namespace: nogoo9
   labels:
     nogoo9/type: "workspace"
     nogoo9/workspace-id: "agent-session-45"
     nogoo9/managed-by: "nogoo9-spawner"
-    nogoo9/user-sub: "anonymous"
+    nogoo9/user-sub: "guest"
 spec:
   terminationGracePeriodSeconds: 120
   initContainers:

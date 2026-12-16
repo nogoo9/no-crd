@@ -19,7 +19,7 @@ The nogoo9 proxy routes HTTP and WebSocket traffic to workspace pods. Authentica
 We need a mechanism to keep workspace sessions alive independently of the JWT lifetime.
 
 ## Decision
-Issue a **stateless, HMAC-signed session cookie** (`nocr_sess`) containing a minimal claim set (`{ sub, roles, iat, exp }`) with its own TTL (default 30 minutes, sliding window). The cookie is signed with HMAC-SHA256 using a shared secret.
+Issue a **stateless, HMAC-signed session cookie** (`nocr_sess`) containing a minimal claim set (`{ sub, roles, scopes, iat, exp }`) with its own TTL (default 30 minutes, sliding window). The cookie is signed with HMAC-SHA256 using a shared secret (and cookies missing `scopes` as an array are rejected).
 
 ### Why stateless (not server-side sessions)
 - **No Redis/shared store needed** — each replica verifies the cookie independently
@@ -54,13 +54,13 @@ Issue a **stateless, HMAC-signed session cookie** (`nocr_sess`) containing a min
 ### C. Token refresh endpoint (server-side refresh_token grant)
 - Pros: Transparent to the user
 - Cons: Requires storing refresh tokens server-side (security risk); some OIDC providers don't issue refresh tokens for public clients
-- Rejected: Security risk of server-side refresh token storage outweighs benefits
+- Rejected in ADR-002: Server-side storage of refresh tokens was avoided; later adopted statelessly in [ADR-013](./ADR-013-workspace-app-authorization.md) and [ADR-023](./ADR-023-refresh-token-lifecycle-and-rotation-safety.md) by encrypting the `refresh_token` client-side into the HttpOnly `nocr_refresh` cookie via AES-256-GCM.
 
 ## Consequences
-- Proxy auth has two paths: signed session cookie (fast, preferred) → JWT validation (fallback)
-- Cookie size is small (~200 bytes) since we only include minimal claims
+- When no `Bearer`, `?token=`, or `nocr_token` credential is sent, proxy and gateway requests authenticate directly via `nocr_sess`; otherwise JWT verification runs first, followed by singleflight `nocr_refresh` renewal and `nocr_sess` fallback (except where `nogoo9/auth-require-token="true"` requires a raw JWT)
+- Cookie size is small (~200–300 bytes) since we only include minimal claims (`sub`, `roles`, `scopes`, `iat`, `exp`)
 - All replicas need the same signing key — resolved automatically via the 4-step cascade
-- WebSocket upgrades use `nocr_sess` cookie instead of raw JWT
+- WebSocket upgrades support `Bearer`, `?token=`, `nocr_token`, `nocr_sess`, and singleflight `nocr_refresh` (`src/server/ws-proxy.ts`), rejecting `nocr_sess`-only upgrades (`401`) on `nogoo9/auth-require-token="true"` workspaces unless refreshed
 - Existing `nocr_token` cookie is still set for backward compatibility
 - Session invalidation on deploy (all pods restart → new key) is acceptable behavior
 

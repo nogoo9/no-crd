@@ -26,9 +26,8 @@ Implement a non-blocking, background-driven template upgrade sequence with dynam
 - The tools return immediately with a status of `"upgrading"` and the newly generated tracking `podName`.
 
 ### 2. DNS-1123 Compliant Unique Naming
-- Upgraded pods are spawned under a unique name by appending a random suffix (e.g., `-up-abcde`).
-- Pod name prefix preserves the original owner's sub (`ws-{oldPodOwner}-{wsId}-up-XXXXX`).
-- The name is sliced dynamically to stay strictly under the 63-character limit enforced by Kubernetes.
+- Upgraded pods are spawned under a unique name by appending a 6-character hex suffix (`-up-${randomBytes(3).toString("hex")}`).
+- Pod name prefix preserves the original owner's sub truncated to 10 characters (`oldPodOwner.slice(0, 10)`) normalized via `toDns1123Label()` (`ws-{ownerPrefix}-{wsId}-up-{6hex}`, strictly bounded to `<= 63` characters).
 
 ### 3. Access Control & Authorization Scoping
 - **`upgrade_all_workspaces`**: Strictly restricted to administrators (`capabilities.isAdmin` / `authCtx.isAdmin`). Rejects non-admin invocations with `Forbidden: Only admin users can upgrade all workspaces`.
@@ -38,19 +37,19 @@ Implement a non-blocking, background-driven template upgrade sequence with dynam
 ### 4. Owner Identity & Routing Preservation
 - During single or bulk workspace upgrades, `upgradeWorkspaceInner` extracts the existing workspace owner identity (`oldPodOwner`) from `oldPod.metadata.labels['nogoo9/user-sub']` or annotations.
 - Newly spawned pods inherit `oldPodOwner` for labels (`nogoo9/user-sub`), annotations, template variable interpolation (`${{user}}`), and pod naming.
-- Workspace routing properties (`workspacePath`, `previewPath`, `workspacePort`, `workspaceName`) are preserved across the upgrade transition.
+- Custom user annotations (non-`nogoo9/*`), `nogoo9/workspace-name`, `nogoo9/template-ref`, and `nogoo9/user-sub` are preserved from `oldPodAnnotations`, while template `nogoo9/*` routing and API annotations (`nogoo9/workspace-path`, `nogoo9/preview-path`, `nogoo9/workspace-port`, `nogoo9/api.*`, etc.) are refreshed from `newTemplateAnnotations` so updated v2 template routes take effect (`src/mcp/spawner/upgrade.ts`). Enforces in-flight upgrade locking (`inFlightUpgradesByApi`), `verifyTemplateAccessOrThrow()`, and `assertSafeNonAdminPodSpec()` before spawning.
 
 ### 5. AsyncLocalStorage Context Propagation
 - Wrap MCP transport execution (`transport.handleRequest`) with `requestContextStore.run({ jwtPayload: (request as any).jwtPayload }, ...)` in the Fastify MCP route handler (`/mcp`).
 - Ensures caller identity (`jwtPayload`) and administrative roles (`isAdmin`) remain accessible to tool handlers across asynchronous execution boundaries.
 
 ### 6. RWO PVC Detection and Upgrade Fallback
-- Check the old pod's volume specifications for PersistentVolumeClaims.
-- **PVC present**: Fall back to a recreate-style upgrade (immediately delete the old pod to release volume locks, then spawn the new pod in the background).
-- **No PVC present**: Run a zero-downtime side-by-side upgrade (spawn the new pod first with `-up-XXXXX` suffix, wait for readiness in the background, and delete the old pod once the new one is ready).
+- Check volume specifications on **both** `oldPodSpec.volumes` and the new template's `parsedSpec.volumes` for `persistentVolumeClaim` mounts.
+- **PVC present**: Fall back to a recreate-style upgrade (delete old pod and poll `readNamespacedPod` up to `120 × 5s` until `404 NotFound` to release volume locks, then spawn the new pod).
+- **No PVC present**: Run a zero-downtime side-by-side upgrade (spawn the new pod first with `-up-XXXXXX` suffix, wait for readiness in the background, and delete the old pod once the new one is ready).
 
 ### 7. Dynamic Active Pod Routing
-- Update the HTTP proxy (`proxyPreHandler`) and WebSocket proxy (`handleUpgradeRequest`) to query all pods matching a workspace ID.
+- Centralize pod selection across HTTP (`proxyPreHandler`) and WebSocket (`handleUpgradeRequest`) via `selectActiveWorkspacePod()` (`src/server/proxy-common.ts`) over all pods matching a workspace ID.
 - Sort matching pods by creation timestamp descending (newest first).
 - Route traffic to the first running/ready pod (having a phase of `Running` and a valid `podIP`), defaulting to the newest pod if none are ready.
 
@@ -58,13 +57,13 @@ Implement a non-blocking, background-driven template upgrade sequence with dynam
 - Group listed pods by workspace ID.
 - If the newest pod is ready, trigger background deletion of any older duplicate pods.
 - If the newest pod is still transitioning (and not timed out), override the workspace status in the list to `"Upgrading"`.
-- If the newest pod has been pending/failing for over 10 minutes (600s):
-  1. Extract failure details from container statuses (e.g. `ImagePullBackOff`).
+- If the newest pod hits `Failed` phase or a terminal container waiting state (`ImagePullBackOff`, `ErrImagePull`, `InvalidImageName`, `CreateContainerConfigError`, `CreateContainerError`), `upgrade.ts` and `reconcileUpgradeTransition()` fast-fail immediately (or time out after `UPGRADE_TIMEOUT_MS = 10 minutes`):
+  1. Extract failure details from container statuses (`extractPodFailureReason`).
   2. Annotate the original pod with the error (`nogoo9/last-upgrade-error`).
   3. Clean up and delete the failed new pod.
 
 ### 9. Eager Startup Reconciliation
-- Run a cluster-wide reconciliation scan (`reconcileUpgradingWorkspaces`) eagerly during HTTP/MCP server startup to sweep and resolve any orphaned/duplicate upgrade pods left behind by previous gateway restarts.
+- Run a reconciliation scan (`reconcileStartupWorkspaces(k8sCtx)` -> `reconcileUpgradingWorkspaces`) asynchronously during HTTP/MCP server startup across the default namespace and all accessible namespaces (`MODE=cluster`) to resolve orphaned/duplicate upgrade pods left behind by previous gateway restarts (`src/mcp/spawner/upgrade-reconciler.ts`).
 
 ## Alternatives Considered
 

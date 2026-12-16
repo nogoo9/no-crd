@@ -1,73 +1,76 @@
 # Programmatic TypeScript SDK
 
-In addition to running as a standalone MCP server, `@nogoo9/no-crd` exports a complete programmatic SDK. You can import it into any Bun, Deno, or Node.js application to orchestrate Kubernetes workspace sandboxes directly without needing the JSON-RPC interface.
+In addition to running as a standalone CLI/HTTP server, `@nogoo9/no-crd` exports programmatic server, Kubernetes, permission, and schema helpers from its package root (`"."` in `package.json`) so you can embed MCP orchestration directly into custom Bun, Deno, or Node.js services.
 
 ---
 
 ## 📦 Core SDK API
 
-The programmatic SDK provides functions that match the actions of the MCP tools.
-
-### Example: Spawning and Listing Workspaces
+### Example: Initializing K8s Context, Validating PodSpecs, & Booting an Embedded Server
 
 ```typescript
 import { KubeConfig } from "@kubernetes/client-node";
-import { 
-  initK8sContext, 
-  spawnWorkspace, 
-  stopWorkspace, 
-  listWorkspaces 
+import {
+  applySpawnerAnnotations,
+  createMcpServer,
+  createPodFromArgs,
+  evaluatePermissions,
+  handleWebRequest,
+  initK8sContext,
+  startHttpServer,
 } from "@nogoo9/no-crd";
 
-// 1. Initialize Kubernetes API Context
-// This automatically loads credentials from default ~/.kube/config or service accounts
+// 1. Initialize Kubernetes API Context (~/.kube/config or in-cluster ServiceAccount)
 const kc = new KubeConfig();
 kc.loadFromDefault();
 const ctx = initK8sContext(kc);
 
-// 2. Spawn a workspace sandbox from a template
-const spawnResult = await spawnWorkspace(ctx, {
-  id: "agent-session-42",
-  templateRef: "nogoo9/default-agent-workspace",
-  context: {
-    "S3_BUCKET": "my-bucket",
-    "S3_FOLDER": "session-42"
-  }
-});
-console.log(`Spawned pod: ${spawnResult.podName}`);
+// 2. Inspect effective RBAC permissions in the target namespace
+const perms = await evaluatePermissions(ctx, "nogoo9");
+console.log("Enabled MCP tools:", perms.enabledTools);
 
-// 3. List active workspaces running in the namespace
-const list = await listWorkspaces(ctx, {
-  namespace: "nogoo9"
-});
-console.log(`Active workspaces count: ${list.workspaces.length}`);
+// 3. Create an MCP Server instance wired to your Kubernetes context
+const mcpServer = await createMcpServer(ctx);
 
-// 4. Terminate the workspace sandbox gracefully
-await stopWorkspace(ctx, {
-  id: "agent-session-42"
+// 4. Optional: Build & create a managed pod with spawner annotation expansion
+const rawSpec = applySpawnerAnnotations(
+  {
+    containers: [{ name: "agent", image: "alpine:latest", command: ["sleep", "3600"] }],
+  },
+  { "nogoo9/default-grace-period": "60" },
+  {},
+);
+await createPodFromArgs(ctx.coreApi, "nogoo9", {
+  name: "custom-agent-pod",
+  spec: rawSpec,
+  labels: { "nogoo9/managed-by": "nogoo9-spawner" },
 });
+
+// 5. Boot HTTP/MCP/Proxy gateway or delegate single Web Requests
+// await startHttpServer(3000, mcpServer);
+export { handleWebRequest, mcpServer };
 ```
 
 ---
 
-## 🗂️ JSON Schema Validation (Zod)
+## 🗂️ Zod PodSpec & Resource Schema Validation
 
-The SDK exposes standard Zod schemas that validate request payloads and output structures. You can consume these to validate input arguments in custom orchestrator frameworks:
+`@nogoo9/no-crd` exports Zod schemas directly from `"@nogoo9/no-crd"` (`src/k8s/schemas.ts`) for validating Kubernetes PodSpecs, containers, volumes, and environment definitions in custom orchestrators:
 
 ```typescript
-import { 
-  SpawnWorkspaceInputSchema, 
-  SpawnWorkspaceOutputSchema 
-} from "@nogoo9/no-crd/schemas";
+import { PodSpecSchema } from "@nogoo9/no-crd";
 
-// Example input validation
-const inputResult = SpawnWorkspaceInputSchema.safeParse({
-  id: "session-abc",
-  templateRef: "node-template",
-  context: { "REPO_URL": "https://github.com" }
+const parsed = PodSpecSchema.safeParse({
+  containers: [
+    {
+      name: "workspace",
+      image: "ghcr.io/nogoo9/sandbox:latest",
+      ports: [{ containerPort: 3000 }],
+    },
+  ],
 });
 
-if (!inputResult.success) {
-  console.error("Invalid arguments:", inputResult.error.format());
+if (!parsed.success) {
+  console.error("Invalid PodSpec:", parsed.error.format());
 }
 ```

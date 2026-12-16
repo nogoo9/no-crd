@@ -32,13 +32,15 @@ Architecture Decision Records (ADRs) capture the reasoning behind significant te
 | [ADR-021](./ADR-021-workspace-api-annotations-and-visibility-controls.md) | Workspace API Annotations and Routing Proxy Visibility Controls | Accepted |
 | [ADR-022](./ADR-022-session-key-health-readiness.md) | Session Key Dependent Health Check Readiness | Accepted |
 | [ADR-023](./ADR-023-refresh-token-lifecycle-and-rotation-safety.md) | Dynamic Cookie TTL Alignment, Stale Cookie Cleanup, and Singleflight Refresh Token Rotation Safety | Accepted |
-| [ADR-024](./ADR-024-non-blocking-workspace-template-upgrade.md) | Non-blocking Workspace Template Upgrade | Accepted |
+| [ADR-024](./ADR-024-non-blocking-workspace-template-upgrade.md) | Non-blocking Workspace Template Upgrade & Multi-User Authorization | Accepted |
 | [ADR-025](./ADR-025-async-local-storage-mcp-request-context.md) | Request Context Propagation over JSON-RPC via AsyncLocalStorage | Accepted |
 | [ADR-026](./ADR-026-non-admin-workspace-concurrency-limits.md) | Non-Admin Workspace Concurrency Limits | Accepted |
 | [ADR-027](./ADR-027-template-role-and-scope-authorization-annotations.md) | Template Role and Scope Authorization Annotations | Accepted |
 | [ADR-028](./ADR-028-websocket-binary-frame-integrity-and-socket-parser-detachment.md) | WebSocket Binary Frame Integrity and Socket Parser Detachment | Accepted |
 | [ADR-029](./ADR-029-cross-runtime-websocket-proxying-and-e2e-testing-boundary.md) | Cross-Runtime WebSocket Proxying and End-to-End Testing Boundary | Accepted |
 | [ADR-030](./ADR-030-ui-profile-submenu-actions-and-manual-sync-controls.md) | UI Profile Submenu Actions and Manual Sync Controls | Accepted |
+| [ADR-031](./ADR-031-fail-closed-identity-validation-and-pod-guardrails.md) | Fail-Closed Identity Validation, K8s-Label Subject Enforcement, and Non-Admin Pod Guardrails | Accepted |
+| [ADR-032](./ADR-032-unified-proxy-trust-boundary-and-session-isolation.md) | Unified HTTP/WebSocket Proxy Kernel, Trust-Boundary Scrubbing, and Session Isolation | Accepted |
 
 ## How to Read ADRs
 
@@ -84,6 +86,18 @@ graph LR
     ADR012 --> ADR025["ADR-025: Request Context via AsyncLocalStorage"]
     ADR014 --> ADR026["ADR-026: Non-Admin Workspace Concurrency Limits"]
     ADR020 --> ADR027["ADR-027: Template Role & Scope Authorization Annotations"]
+    ADR011 -.-> ADR028["ADR-028: WebSocket Binary Frame Integrity & Parser Detachment"]
+    ADR028 --> ADR029["ADR-029: Cross-Runtime WebSocket & Node E2E Boundary"]
+    ADR011 --> ADR030["ADR-030: UI Profile Submenu & Manual Sync"]
+    ADR017 --> ADR030
+    ADR014 --> ADR031["ADR-031: Fail-Closed Identity & Pod Guardrails"]
+    ADR016 --> ADR031
+    ADR020 --> ADR031
+    ADR025 --> ADR031
+    ADR003 --> ADR032["ADR-032: Unified Proxy Kernel & Session Isolation"]
+    ADR013 --> ADR032
+    ADR021 --> ADR032
+    ADR023 --> ADR032
     style ADR002 fill:#4a9eff,color:#fff
     style ADR003 fill:#4a9eff,color:#fff
     style ADR005 fill:#4a9eff,color:#fff
@@ -111,6 +125,11 @@ graph LR
     style ADR025 fill:#f59e0b,color:#fff
     style ADR026 fill:#f59e0b,color:#fff
     style ADR027 fill:#f59e0b,color:#fff
+    style ADR028 fill:#f59e0b,color:#fff
+    style ADR029 fill:#f59e0b,color:#fff
+    style ADR030 fill:#4a9eff,color:#fff
+    style ADR031 fill:#f59e0b,color:#fff
+    style ADR032 fill:#4a9eff,color:#fff
 ```
 
 - **Blue**: Authentication & session management chain

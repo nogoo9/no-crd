@@ -24,7 +24,7 @@ Adopt the official MCP SDK **per-session factory pattern**:
 | Mode | Pattern |
 |------|---------|
 | **Stateless** | Fresh `McpServer` + `Transport` per HTTP request |
-| **Stateful** | Fresh `McpServer` + `Transport` per session, stored in `activeSessions` map keyed by `mcp-session-id` |
+| **Stateful** | Fresh `McpServer` + `Transport` per session, managed by `McpSessionManager` (`src/server/sse.ts`) keyed by `mcp-session-id` with `ownerSub` ownership binding (`403` on cross-user reuse, max `1000` sessions, `30m` idle eviction) |
 | **Test** | Fresh `McpServer` connected to an injected `globalTransport` on first use |
 | **Startup** | Throwaway `McpServer` validates RBAC/tool registration, then is discarded (ADR-009 preserved) |
 
@@ -33,17 +33,17 @@ The `globalMcpServer` global variable is **removed entirely**.
 ### Implementation
 
 ```typescript
-// Factory: each session gets its own McpServer
+// Factory: each session gets its own McpServer (guarded by McpSessionManager + ownerSub check)
 const server = await createMcpServer(getK8sContext());
 registerUiApp(server, DIST_DIR);
 const transport = new WebStandardStreamableHTTPServerTransport({
   sessionIdGenerator: () => uuidv7(),
+  enableJsonResponse: true,
   onsessioninitialized: (sessId) => {
-    activeSessions.set(sessId, { server, transport });
+    sessionManager.set(sessId, { server, transport, ownerSub });
   },
   onsessionclosed: (sessId) => {
-    activeSessions.delete(sessId);
-    void server.close().catch(() => {});
+    sessionManager.delete(sessId);
   },
 });
 await server.connect(transport);
@@ -73,7 +73,8 @@ The MCP SDK does not support multiplexing multiple transports on one server. Thi
 
 ### Negative
 
-- **Per-session overhead**: Each session creates a new `McpServer` and re-registers tools. In practice this is ~5ms and acceptable — `createMcpServer()` performs no I/O (RBAC evaluation is cached).
+- **Per-session overhead**: Each session creates a new `McpServer` and re-registers tools. In practice this is ~5ms and acceptable — `evaluatePermissions()` caches RBAC results with a 5-minute TTL (`PERMISSION_CACHE_TTL_MS = 300_000`, skipping caching on transient SSAR errors).
+- **Session isolation**: `getMcpServerAndTransport()` (`src/server/index.ts`) binds sessions to `ownerSub` (`403` on cross-user reuse, `401` when `AUTH_ENABLED=true` lacks `ownerSub`, `404` on unknown session IDs, and `405` on non-`POST` in stateless mode).
 - **Startup validation is throwaway**: The eagerly-created validation server at boot is discarded. This is intentional — it exists only to fail-fast on RBAC misconfiguration (ADR-009).
 
 ## References

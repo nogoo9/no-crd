@@ -48,33 +48,33 @@ When an upgrade is requested for a workspace via the `upgrade_workspace` or `upg
 
 ```mermaid
 flowchart TD
-    Start["Upgrade Triggered"] --> CheckPVC{"Has PVC (RWO)?"}
+    Start["Upgrade Triggered (RBAC + Lock Validated)"] --> CheckPVC{"Any PVC on old or new spec?"}
     
-    CheckPVC -- "Yes (Recreate)" --> DeleteOldRecreate["Delete Old Pod First (Release Volume Lock)"]
-    DeleteOldRecreate --> SpawnNewRecreate["Spawn New Upgraded Pod"]
+    CheckPVC -- "Yes (Recreate)" --> DeleteOldRecreate["Delete Old Pod First (Poll 404 up to 10m)"]
+    DeleteOldRecreate --> SpawnNewRecreate["Spawn New Upgraded Pod (-up-6hex)"]
     SpawnNewRecreate --> End["Upgrade Finished"]
     
-    CheckPVC -- "No (Side-by-Side)" --> SpawnNewSbS["Spawn New Pod (Unique Name)"]
-    SpawnNewSbS --> PollReady{"Is New Pod Ready?"}
+    CheckPVC -- "No (Side-by-Side)" --> SpawnNewSbS["Spawn New Pod (-up-6hex)"]
+    SpawnNewSbS --> PollReady{"Ready or Fast-Fail Error?"}
     
     PollReady -- "Yes (Success)" --> DeleteOldSbS["Delete Old Pod"]
     DeleteOldSbS --> End
     
-    PollReady -- "No / Timeout (10m)" --> AnnotateOld["Annotate Old Pod with Error Log"]
+    PollReady -- "ImagePullBackOff / Timeout (10m)" --> AnnotateOld["Annotate Old Pod (nogoo9/last-upgrade-error)"]
     AnnotateOld --> DeleteNewFailed["Delete Failed New Pod"]
     DeleteNewFailed --> End
 ```
 
-### 1. Non-Blocking In-Flight Execution
-The upgrade tool schedules the workflow in the background and resolves immediately with status `"upgrading"` and the `podName` tracking ID. This prevents client timeouts when container images take time to download.
+### 1. Non-Blocking In-Flight Execution & Safety Checks
+Before scheduling an upgrade, the handler verifies ownership/admin rights, checks `verifyTemplateAccessOrThrow()` against `nogoo9/allowed-roles` / `nogoo9/allowed-scopes`, enforces `assertSafeNonAdminPodSpec()` on the target spec, and acquires an in-flight lock (`inFlightUpgradesByApi`) preventing concurrent upgrades for the same workspace. It returns immediately with status `"upgrading"` and the generated `podName`.
 
 ### 2. Upgraded Pod Naming
-To support concurrent execution during side-by-side upgrades, the new pod is spawned with a unique DNS-1123 compliant name including a random suffix:
-`ws-<user>-<workspace-id>-up-<suffix>` (e.g. `ws-john-my-workspace-up-a2f5c`).
+To avoid collisions during upgrades, the new pod is spawned with a DNS-1123 compliant name preserving up to 10 characters of the original owner's subject plus a 6-character hex suffix (`randomBytes(3)`):
+`ws-<ownerPrefix>-<workspace-id>-up-<6hex>` (e.g. `ws-writeuser-my-workspace-up-a2f5c1`, normalized via `toDns1123Label`).
 
-### 3. Volume Lock Fallback (RWO PVCs)
-*   **Side-by-Side Upgrades (Default)**: For workspaces with no volumes or ReadWriteMany volumes, the Spawner spawns the new pod *alongside* the old pod. It waits for the new pod to become ready before terminating the old one, minimizing downtime.
-*   **Recreate-Style Upgrades**: Kubernetes PersistentVolumeClaims (PVCs) using `ReadWriteOnce` (RWO) access mode cannot be mounted by multiple pods concurrently. If the Spawner detects an RWO PVC, it falls back to a recreate flow: it deletes the old pod **first** to unmount the volume and release volume attachment locks, and then spawns the upgraded new pod.
+### 3. Volume Lock Fallback (Any-PVC Recreate Mode)
+*   **Side-by-Side Upgrades (No PVCs)**: When neither the running pod nor the updated template defines `persistentVolumeClaim` volumes, the Spawner spawns the upgraded pod alongside the old pod and waits for readiness before deleting the old pod, minimizing downtime.
+*   **Recreate-Style Upgrades (Any PVC)**: Whenever `persistentVolumeClaim` volumes are present on **either** the existing pod or the new template spec, the Spawner falls back to recreate-style upgrades so volume locks never deadlock: it deletes the old pod, polls `readNamespacedPod` (up to `120 × 5s`) until `404 NotFound` confirms full termination, and then spawns the new pod.
 
 ---
 
@@ -82,15 +82,15 @@ To support concurrent execution during side-by-side upgrades, the new pod is spa
 
 During a side-by-side upgrade, both the old and new pods exist simultaneously. The HTTP proxy and WebSocket proxy handle traffic cutover seamlessly:
 
-*   **Active Routing Target**: The proxies query all matching workspace pods, sort them by `creationTimestamp` in descending order (newest first), and route traffic to the **first running and ready pod**.
+*   **Active Routing Target**: `selectActiveWorkspacePod()` (`src/server/proxy-common.ts`) sorts matching workspace pods by `creationTimestamp` descending (newest first) and routes traffic to the **first pod with `status.phase === "Running"` and a valid `status.podIP`** (falling back to the newest pod if none has started yet).
 *   **WebSocket Persistence**: Active WebSocket connections (such as terminals) stay connected to the old pod and are only terminated when the old pod is deleted. Once terminated, the client automatically reconnects, routing cleanly to the upgraded new pod.
 
 ---
 
 ## 📝 Error Logging & Reconciliation
 
-### Upgrade Error Log
-If the new pod fails to start or become ready within a 10-minute timeout (e.g., due to `ImagePullBackOff`, OOM, or spec errors):
+### Upgrade Error Log (Fast-Fail & Timeout)
+If the new pod enters `Failed` phase or hits a terminal waiting error (`ImagePullBackOff`, `ErrImagePull`, `InvalidImageName`, `CreateContainerConfigError`, `CreateContainerError`), it **fast-fails immediately** (or times out after 10 minutes):
 1.  The upgrade is aborted.
 2.  The failed new pod is deleted to free cluster resources.
 3.  The detailed failure log is annotated onto the old pod under `nogoo9/last-upgrade-error`:
@@ -106,4 +106,4 @@ If the new pod fails to start or become ready within a 10-minute timeout (e.g., 
 4.  The old pod remains running and active, preventing user outage.
 
 ### Interruption Reconciliation
-If the MCP server crashes or restarts during an in-flight upgrade, a reconciliation scan runs on server startup. It scans all workspaces in the namespace, completes the deletion of old pods if the new ones are ready, or rolls back and cleans up failed new pods if they timed out during the offline period.
+If the MCP server crashes or restarts during an in-flight upgrade, `reconcileStartupWorkspaces()` (`src/mcp/spawner/upgrade-reconciler.ts`) runs asynchronously on startup across the default namespace and all accessible namespaces (`MODE=cluster`), alongside lazy reconciliation on `list_workspaces`, `get_workspace`, and `upgrade_all_workspaces`. It deletes old pods once upgraded pods are ready and rolls back failed upgrade pods immediately.

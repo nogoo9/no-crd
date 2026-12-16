@@ -32,10 +32,10 @@ Implement a hardened admin access policy and scope hierarchy in the authenticati
    If a required scope (`AUTH_REQUIRED_READ_SCOPE`, `AUTH_REQUIRED_WRITE_SCOPE`, or `AUTH_REQUIRED_ADMIN_SCOPE`) is configured (non-empty) and the token payload contains no scope claim (or lacks a matching scope), `hasRequiredScope` fails closed and returns `false`. Scope checks are only skipped when the configured required scope is explicitly empty (`""`) or the user subject is whitelisted in `AUTH_ADMIN_USERS`.
 
 4. **Integration with MCP Tools**:
-   Refactor all administrative authorization checks in pod tools (`src/mcp/pods.ts`) and spawner tools (`src/mcp/spawner.ts`) to use `verifyAccessOrThrow(jwtPayload, "admin")`.
+   Refactor administrative authorization checks in pod tools (`src/mcp/pods/index.ts`), spawner tools (`src/mcp/spawner/handlers/index.ts`, `src/mcp/spawner/helpers.ts`, `src/mcp/spawner/upgrade.ts`), and template tools (`src/mcp/templates/index.ts`) to use `isAdminUser(activeJwtPayload)` (which honors `AUTH_ADMIN_USERS` allowlist entries in addition to `verifyAccessOrThrow(jwtPayload, "admin")`).
 
 5. **Sandbox Infrastructure alignment**:
-   Add `"nogoo9:admin"` as a client scope in Keycloak configuration (`realm-configmap.yaml`), default client scopes, and define it in the MCP server deployment environment specs.
+   Add `"nogoo9:admin"` (alongside `mcp:read`, `mcp:write`, `offline_access`) to Keycloak client scopes (`optionalClientScopes` in `infra/k3d/manifests/keycloak/realm-configmap.yaml`, while `defaultClientScopes` stays `openid`, `profile`, `email`) and configure the admin scope environment variables in the MCP deployment manifest.
 
 ## Alternatives Considered
 

@@ -154,7 +154,7 @@ The server and command-line utility are configurable using CLI options or enviro
 | `--auth-required-read-scope` | `AUTH_REQUIRED_READ_SCOPE` | `nogoo9:read` | String | OAuth scope required for read operations. If not set, read scope check is bypassed. |
 | `--auth-required-write-scope` | `AUTH_REQUIRED_WRITE_SCOPE` | `nogoo9:write` | String | OAuth scope required for write/mutation operations. If not set, write scope check is bypassed. |
 | `--auth-required-admin-scope` | `AUTH_REQUIRED_ADMIN_SCOPE` | `nogoo9:admin` | String | OAuth scope required for administrator operations. If not set, admin scope check is bypassed. |
-| - | `AUTH_ADMIN_USERS` | `` | Comma-separated list of user subject IDs (sub) | Comma-separated list of user subject IDs (sub) granted admin privileges without requiring OIDC scope/role claims (workaround fallback). |
+| - | `AUTH_ADMIN_USERS` | `[]` | Comma-separated list of user subject IDs (sub) | Comma-separated list of user subject IDs (sub) granted admin privileges without requiring OIDC scope/role claims (workaround fallback). |
 | `--auth-required-read-role` | `AUTH_REQUIRED_READ_ROLE` | `viewer` | String | User role required for read operations. If not set, read role check is bypassed. |
 | `--auth-required-write-role` | `AUTH_REQUIRED_WRITE_ROLE` | `user` | String | User role required for write/mutation operations. If not set, write role check is bypassed. |
 | - | `PROXY_SESSION_TTL` | `1800` | Number | Session cookie expiration lifetime in seconds (sliding window duration). |
@@ -252,11 +252,14 @@ metadata:
   name: nogoo-mcp
 rules:
   - apiGroups: [""]
-    resources: ["pods"]
+    resources: ["pods", "pods/status"]
     verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list"]
@@ -294,11 +297,14 @@ metadata:
   namespace: nogoo9
 rules:
   - apiGroups: [""]
-    resources: ["pods"]
+    resources: ["pods", "pods/status"]
     verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
@@ -338,7 +344,7 @@ See [ADR-001](docs/decisions/ADR-001-template-file-format.md) for format details
 
 To register a template with the spawner, create a `ConfigMap` meeting the following requirements:
 1. **Discovery Label**: Must be labeled with `nogoo9/pod-template: "true"`.
-2. **Spec Key**: The `data` block must contain a key named `spec` whose value is a JSON string conforming to the `PodSpecSchema` (e.g. `containers`, `volumes`, `restartPolicy`).
+2. **Spec Key**: The `data` block must contain a key named `spec` whose value is a YAML or JSON string conforming to the `PodSpecSchema` (e.g. `containers`, `volumes`, `restartPolicy`). See [ADR-001](docs/decisions/ADR-001-template-file-format.md).
 3. **Behavior Customization**: Set `annotations` on the `ConfigMap` metadata to configure advanced spawner integrations (like IAM role binding, init containers, and pre-stop lifecycle hooks).
 
 #### Example Template Definition:
@@ -427,6 +433,7 @@ The spawner inspects `ConfigMap` metadata annotations (and custom inline annotat
 | `nogoo9/api.last_activity.refresh` | Annotation (Duration) | Explicitly configures the reload frequency for the reserved `last_activity` epoch timestamp API on the workspace dashboard card (e.g., `30s`, `1m`, `init`). |
 | `nogoo9/allowed-roles` | Annotation (Comma-separated) | Comma-separated list of user roles allowed to spawn workspaces from this template (e.g., `developer,lead-dev`). Admins always bypass role restrictions. |
 | `nogoo9/allowed-scopes` | Annotation (Comma-separated) | Comma-separated list of OAuth scopes allowed to spawn workspaces from this template (e.g., `nogoo9:write`). Admins always bypass scope restrictions. |
+| `nogoo9/last-upgrade-error` | Annotation (String) | Records the failure reason when a non-blocking workspace template upgrade fails or fast-fails (e.g., `ImagePullBackOff`), and is cleared once a subsequent upgrade completes. *(Available from v0.18.0)* |
 
 <!-- TEMPLATE_ANNOTATIONS_TABLE_END -->
 
@@ -443,57 +450,50 @@ You can import `@nogoo9/no-crd` in your Bun, Deno, or Node.js codebase to contro
 
 ```typescript
 import { KubeConfig } from "@kubernetes/client-node";
-import { 
-  initK8sContext, 
-  spawnWorkspace, 
-  stopWorkspace, 
-  listWorkspaces 
+import {
+  applySpawnerAnnotations,
+  createMcpServer,
+  createPodFromArgs,
+  evaluatePermissions,
+  initK8sContext,
+  PodSpecSchema,
 } from "@nogoo9/no-crd";
 
-// 1. Initialize Kubernetes API Context (optionally pass custom configuration)
+// 1. Initialize Kubernetes API Context
 const kc = new KubeConfig();
 kc.loadFromDefault();
 const ctx = initK8sContext(kc);
 
-// 2. Spawn a workspace sandbox from a template
-const spawnResult = await spawnWorkspace(ctx, {
-  id: "agent-session-42",
-  templateRef: "nogoo9/default-agent-workspace",
-  context: {
-    "S3_BUCKET": "my-bucket",
-    "S3_FOLDER": "session-42"
-  }
-});
-console.log(`Spawned pod: ${spawnResult.podName}`);
+// 2. Inspect effective RBAC permissions and boot an MCP server instance
+const perms = await evaluatePermissions(ctx, "nogoo9");
+console.log("Enabled tools:", perms.enabledTools);
+const mcpServer = await createMcpServer(ctx);
 
-// 3. List active workspaces running in the namespace
-const list = await listWorkspaces(ctx, {
-  namespace: "nogoo9"
+// 3. Validate a PodSpec and create a managed pod with spawner annotations
+const spec = PodSpecSchema.parse({
+  containers: [{ name: "agent", image: "alpine:latest", command: ["sleep", "3600"] }],
 });
-console.log(`Active workspaces count: ${list.workspaces.length}`);
-
-// 4. Terminate the workspace sandbox
-await stopWorkspace(ctx, {
-  id: "agent-session-42"
+const expandedSpec = applySpawnerAnnotations(spec, { "nogoo9/default-grace-period": "60" }, {});
+await createPodFromArgs(ctx.coreApi, "nogoo9", {
+  name: "agent-pod-42",
+  spec: expandedSpec,
+  labels: { "nogoo9/managed-by": "nogoo9-spawner" },
 });
 ```
 
-### 2. Workspace Routing Proxy (Experimental)
+### 2. Workspace HTTP & WebSocket Routing Proxy
 
-> [!WARNING]
-> The workspace routing proxy and JWT authentication engine are experimental and likely to change in the next version.
-
-The server includes a built-in reverse proxy routing service. HTTP requests targeting:
+The server includes a built-in HTTP and binary WebSocket reverse proxy routing service. Requests targeting:
 `http://<mcp-server-host>/route/<workspace-id>/<subpath>`
-are dynamically proxied directly to the running workspace pod's IP address inside the cluster.
+are dynamically proxied directly to the active workspace pod's IP address inside the cluster (`proxy-common.ts` & `ws-proxy.ts`, run on **Node.js** in production for WebSocket proxying).
 
 If `AUTH_ENABLED` is true:
-- **Token Bootstrapping & Path-Scoped Cookies**: Since standard browser navigations (links, iframes) cannot transmit custom HTTP headers, the client passes the active JWT via a `?token=` query parameter on initial redirect. The proxy validates it and issues a secure, path-scoped cookie (`nocr_token`), allowing subsequent resource requests (JS, CSS, images, WebSockets) to authenticate seamlessly without URL parameters.
-- **Direct Access Redirect (SSO)**: Accessing a workspace URL directly without active credentials redirects you to the main dashboard's login screen. Once logged in, the dashboard automatically routes you back to the target workspace URL with a fresh bootstrap token.
-- **Resource Ownership Verification**: The workspace pod's `nogoo9/user-sub` label must match the JWT's subject claim, preventing unauthorized access to other users' workspaces.
+- **Token Bootstrapping & Path-Scoped Cookies**: Since standard browser navigations (`<a>`, `<iframe>`) cannot transmit custom HTTP headers, the gateway validates `?token=` (or `Bearer`) and issues path-scoped `nocr_token` cookies (`Path=${basePrefix}/route/<id>/`, TTL clamped via `min(exp, PROXY_TOKEN_COOKIE_TTL)`), gateway-scoped HMAC `nocr_sess` cookies (`Path=${basePrefix}/`), and AES-256-GCM encrypted `nocr_refresh` cookies (`POST /auth/set-refresh`) with `; Secure` controlled by `AUTH_COOKIE_SECURE` (`auto`/`true`/`false`) + `TRUST_PROXY`.
+- **Direct Access Redirect (SSO) & Header Scrubbing**: Accessing a workspace URL directly without active credentials redirects HTML requests to `${basePrefix}/?redirect_uri=...`; upstream proxies strip caller-supplied identity headers and gateway `nocr_*` cookies before injecting verified headers (`x-user-sub`, `x-forwarded-user`, `x-user-roles`, `x-forwarded-email`, `x-workspace-jwt`, `authorization`) except on `no-auth` workspaces.
+- **Resource Ownership Verification & Strict Claims**: Extracted `AUTH_SUB_JSONPATH` identities must satisfy Kubernetes label-value syntax (`403` otherwise), matching the pod's `nogoo9/user-sub` label for tenant isolation (`POST /logout` clears cookies safely; `GET /logout` returns `405`).
 - **Proxy target port**: Inside the workspace pod defaults to `3000` or can be overridden via pod annotation `nogoo9/workspace-port` or the `DEFAULT_WORKSPACE_PORT` environment variable.
-- **Multi-Port / Custom API Routing**: You can expose and route additional APIs inside the pod (e.g., a web terminal or secondary service) by defining custom annotations in the template (e.g., `nogoo9/api.terminal.port: "7681"`, `nogoo9/api.terminal.path: "/terminal"`). The proxy will dynamically handle subpath routing and method checks.
-- A **stateless signed session cookie** (`nocr_sess`) is minted on first successful JWT validation, enabling workspace traffic to survive short-lived token expiry. *(Available from v0.4.0)* See [ADR-002](docs/decisions/ADR-002-stateless-session-cookies.md) and [ADR-003](docs/decisions/ADR-003-peer-discovery-session-key.md) for design details.
+- **Multi-Port / Custom API Routing**: You can expose and route additional APIs inside the pod (e.g., a web terminal or secondary service) by defining custom annotations in the template (e.g., `nogoo9/api.terminal.port: "7681"`, `nogoo9/api.terminal.path: "/terminal"`, `nogoo9/api.terminal.visibility: "private"`).
+- **Zero-Secrets-RBAC Session Key Cascade**: `nocr_sess` and `nocr_refresh` keys resolve automatically across replicas (`PROXY_SESSION_SECRET` / `JWT_SECRET` -> best-effort K8s Secret -> dedicated `INTERNAL_PORT` peer discovery -> in-memory fallback). See [ADR-002](docs/decisions/ADR-002-stateless-session-cookies.md), [ADR-003](docs/decisions/ADR-003-peer-discovery-session-key.md), and [ADR-032](docs/decisions/ADR-032-unified-proxy-trust-boundary-and-session-isolation.md).
 
 For a detailed breakdown of the redirection lifecycle, Keycloak configuration, and JWT claims, see the [SSO & OIDC Integration Guide](docs/deploy/sso-identity.md).
 
@@ -513,7 +513,7 @@ When the server runs in HTTP/SSE transport mode, the visual **React Pod Manager 
 - **Three-Source Theme Merge Engine**: CSS stylesheets are dynamically scanned and merged from:
   1. **Kubernetes ConfigMap** (`THEMES_CONFIGMAP` environment variable).
   2. **Custom Local Directory** (`THEMES_DIR` environment variable, defaults to `themes/`).
-  3. **Built-In Catalog** (pre-baked styles: Dracula, Nord, Stripe, Slack, Vercel, Apple, Superhuman, Notion, and Antigravity).
+  3. **Built-In Catalog** (pre-baked styles: Dracula, Linear, Nord, Stripe, Slack, Vercel, Apple, Superhuman, Notion, and Antigravity).
 
 Duplicate theme IDs are resolved according to priority: ConfigMap > Local Directory > Built-In Catalog. For detailed customization guidelines and CSS templates, see the [Dashboard Themes & Branding Guide](docs/deploy/themes-branding.md).
 
@@ -541,17 +541,23 @@ Manage preconfigured pod specifications stored as standard Kubernetes ConfigMaps
 - **`create_pod_from_template`**: Spawn a pod using a template, applying container overrides (environment variables, commands, resources) and top-level overrides.
 
 ### Agent Workspace (Spawner) Tools
-Specially designed for AI agents to safely spawn and clean up their own workspace sandboxes.
-- **`list_workspaces`**: List active agent workspaces (with JWT/owner mapping support).
+Specially designed for AI agents to safely spawn, inspect, upgrade, and clean up their own workspace sandboxes.
+- **`list_workspaces`**: List active agent workspaces (with owner isolation and upgrade reconciliation).
+- **`get_workspace`**: Fetch detailed status, pod IP, ports, APIs, and routing metadata for a workspace.
+- **`get_workspace_events`**: Retrieve Kubernetes pod lifecycle events for a workspace.
 - **`spawn_workspace`**: Spawn a workspace sandbox pod. Features:
   - **Context Validation (`nogoo9/required-context`)**: Requires the caller to supply critical env variables (e.g. API keys) before spawning.
   - **Init Containers (`nogoo9/init-image` / `nogoo9/init-command`)**: Initialize workspace directories/files before main containers start.
   - **Pre-Stop Hooks (`nogoo9/pre-stop-command`)**: Run custom cleanup commands (e.g., commit/sync code to git or S3) upon termination.
   - **IAM Role Mapping (`nogoo9/iam-role-arn`)**: Dynamically provisions AWS EKS IAM Role service accounts.
 - **`stop_workspace`**: Clean up and terminate the workspace pod.
+- **`upgrade_workspace`**: Perform a non-blocking template upgrade on a target workspace (PVC recreate or side-by-side swap).
+- **`upgrade_all_workspaces`**: Admin-only bulk upgrade for all outdated workspaces in the active namespace.
 
 ### Utilities
 - **`current_namespace`**: Returns active namespace and access mode.
+- **`check_permissions`**: Interrogates Kubernetes SSAR RBAC permissions and enabled/disabled tools.
+- **`get_capabilities`**: Returns `{ enabledTools, managedOnly, authEnabled, isAdmin, version }`.
 
 ### MCP Resources
 - **`pod-template://{namespace}/{name}`**: Exposes stored pod templates directly as read-only MCP resources.
@@ -613,8 +619,12 @@ bun run typecheck
 
 ### Running Tests
 ```bash
-# Run unit tests
+# Run unit tests (src/ + scripts/update-docs.test.ts)
 moon run mcp:test
+
+# Run UI & Node.js real-socket WebSocket E2E suites
+bun run test:e2e-ui
+bun run test:e2e-ws
 
 # Run full spawner workspace lifecycle tests (requires local k3d)
 bun run test:lifecycle

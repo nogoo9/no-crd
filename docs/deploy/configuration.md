@@ -13,27 +13,25 @@ graph TD
     Start["1. Start Process"] --> AuthVal["2. Validate Auth Config"]
     AuthVal --> LogSetup["3. Configure LogTape Sinks"]
     LogSetup --> K8sProbe["4. K8s Connectivity Check (listNamespacedPod)"]
-    K8sProbe --> McpRegister["5. Eager MCP Tool Validation"]
-    McpRegister --> BindPort["6. Bind Public Port (PORT) + Pod-Internal Peer Port (INTERNAL_PORT, if needed)"]
-    BindPort --> ResolSession["7. Eager Session Key Resolution"]
-    ResolSession --> HealthWait["8. Healthz returns 503 (Waiting for Key)"]
-    HealthWait --> KeyResolved["9. Key Resolved"]
-    KeyResolved --> Ready["10. Healthz returns 200 OK (Pod Ready)"]
+    K8sProbe --> Reconcile["5. Schedule Startup Upgrade Reconciliation"]
+    Reconcile --> McpRegister["6. Eager MCP Tool Validation"]
+    McpRegister --> BindPort["7. Bind Public Port (PORT)"]
+    BindPort --> HealthWait["8. Healthz returns 503 while Key Resolves"]
+    HealthWait --> ResolSession["9. Resolve Env / Secret or Peer Discovery + Bind INTERNAL_PORT"]
+    ResolSession --> Ready["10. Healthz returns 200 OK (Pod Ready)"]
 ```
 
 ### Detailed Startup Steps:
 
-1. **Polyfill & Validation**: Global polyfills (such as `Buffer`) are loaded first for Deno/Node compatibility. If authentication is enabled (`AUTH_ENABLED=true`), the OIDC URL configurations, `AUTH_COOKIE_SECURE`, `TRUST_PROXY`, and numeric cookie TTL bounds are validated.
+1. **Polyfill & Validation**: Global polyfills (such as `Buffer`) are loaded first for Deno/Node compatibility. If authentication is enabled (`AUTH_ENABLED=true`), startup checks that `OAUTH_DISCOVERY_URL` or `OAUTH_AUTHORIZATION_URL` is provided (and `INTERNAL_PORT !== PORT`). `AUTH_COOKIE_SECURE` throws on invalid values when config is read, while invalid numeric cookie TTL values log a warning and fall back to defaults.
 2. **Logging Initialization**: Configures `LogTape` logger sinks. If utilizing the `stdio` transport, the console logging outputs are suppressed (`console.log = () => {}`) to preserve stdin/stdout protocol integrity.
-3. **Eager Kubernetes Connectivity Check**: Probes the Kubernetes API server using a `listNamespacedPod` request (with `limit: 1`). If the connection is refused or the API is unreachable, the server exits immediately with actionable hints.
+3. **Eager Kubernetes Connectivity Check & Upgrade Reconciliation**: Probes the Kubernetes API server using a `listNamespacedPod` request (`limit: 1`). If unreachable, the server exits immediately with actionable hints. Otherwise, it schedules `reconcileStartupWorkspaces()` in the background to recover any interrupted template upgrades.
 4. **Eager MCP Tool Registration Validation**: Constructs a throwaway MCP server instance to verify that the pod's RBAC service account holds the required permissions to list resources and register tools.
-5. **Fastify Server Binding**: Binds the public HTTP/HTTPS listener on `PORT` (`3000`). If step 1/2 (`env`/K8s `Secret`) does not resolve the session key, every replica binds the dedicated pod-internal listener on `INTERNAL_PORT` (`3001`, never exposed via Service or Ingress) once its session key is ready.
-6. **Eager Session Key Resolution**: Initiates the session key negotiation/resolution cascade (`resolveSessionSecretWithPeers()`):
-   - Reads environment variables (`PROXY_SESSION_SECRET` / `JWT_SECRET`).
-   - Attempts to read or create a Kubernetes Secret (`nogoo9-session-key`).
-   - Queries sibling controller pods over `INTERNAL_PORT` (`/internal/session-key`, skipping workspace pods and verifying sibling pod IPs) if `secrets` RBAC is absent.
-   - Generates a random key in-memory as a fallback and exposes it on `INTERNAL_PORT` for newer sibling replicas.
-7. **Liveness & Readiness Block**: Until the session key is resolved, `/healthz` and `/mcp/healthz` endpoints will respond with `503 Service Unavailable`. This blocks Kubernetes ingress traffic from routing to the booting pod until it has successfully aligned on the session key.
+5. **Public Fastify Server Binding**: Binds the public HTTP/HTTPS listener on `PORT` (`3000`) first. While session-key resolution completes asynchronously, `/healthz` and `/mcp/healthz` return `503 Service Unavailable`.
+6. **Background Session Key Resolution & Conditional `INTERNAL_PORT` Listener**:
+   - First runs `resolveSessionSecretFromEnvOrStore()`: checks environment variables (`PROXY_SESSION_SECRET` / `JWT_SECRET`), then attempts to read or create the best-effort Kubernetes Secret (`nogoo9-session-key`).
+   - Only if env and Secret do not resolve a key does `resolveSessionSecretWithPeers()` run: elects the oldest sibling controller pod as leader, queries older peers over `INTERNAL_PORT` (`3001`, excluded from Service and Ingress, verifying sibling pod IPs, `X-Nogoo9-Internal`, and no proxy headers), and binds `HOST:INTERNAL_PORT` inside `onKeyReady` once the key is ready (falling back to an in-memory random key if solo).
+7. **Readiness Unblocked**: Once `sessionKeyReadyPromise` settles, `/healthz` and `/mcp/healthz` respond with `200 OK`.
 
 ---
 
@@ -113,7 +111,7 @@ graph TD
 | `--auth-required-read-scope` | `AUTH_REQUIRED_READ_SCOPE` | `nogoo9:read` | String | OAuth scope required for read operations. If not set, read scope check is bypassed. |
 | `--auth-required-write-scope` | `AUTH_REQUIRED_WRITE_SCOPE` | `nogoo9:write` | String | OAuth scope required for write/mutation operations. If not set, write scope check is bypassed. |
 | `--auth-required-admin-scope` | `AUTH_REQUIRED_ADMIN_SCOPE` | `nogoo9:admin` | String | OAuth scope required for administrator operations. If not set, admin scope check is bypassed. |
-| - | `AUTH_ADMIN_USERS` | `` | Comma-separated list of user subject IDs (sub) | Comma-separated list of user subject IDs (sub) granted admin privileges without requiring OIDC scope/role claims (workaround fallback). |
+| - | `AUTH_ADMIN_USERS` | `[]` | Comma-separated list of user subject IDs (sub) | Comma-separated list of user subject IDs (sub) granted admin privileges without requiring OIDC scope/role claims (workaround fallback). |
 | `--auth-required-read-role` | `AUTH_REQUIRED_READ_ROLE` | `viewer` | String | User role required for read operations. If not set, read role check is bypassed. |
 | `--auth-required-write-role` | `AUTH_REQUIRED_WRITE_ROLE` | `user` | String | User role required for write/mutation operations. If not set, write role check is bypassed. |
 | - | `PROXY_SESSION_TTL` | `1800` | Number | Session cookie expiration lifetime in seconds (sliding window duration). |

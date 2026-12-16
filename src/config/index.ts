@@ -31,7 +31,12 @@ function mapSchemaToParams(schema: Record<string, any>): ConfigParam[] {
 
 			let defaultFormatted = "-";
 			if (item.defaultVal !== undefined) {
-				if (item.defaultVal === "") {
+				if (Array.isArray(item.defaultVal)) {
+					defaultFormatted =
+						item.defaultVal.length === 0
+							? "`[]`"
+							: `\`${item.defaultVal.join(",")}\``;
+				} else if (item.defaultVal === "") {
 					defaultFormatted = '`""`';
 				} else {
 					defaultFormatted = `\`${item.defaultVal}\``;

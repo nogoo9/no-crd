@@ -246,7 +246,7 @@ The Google Antigravity visual brand represents a **high-tech, agent-first visual
 2. **Space-Derived Contrast System**: Swapping between clean light-mode cards (`{colors.canvas}`) and a futuristic dark-mode deep canvas (`{colors.surface-dark}` — #0b0c10) accented with Google Blue (`{colors.primary}` — #1a73e8) and neon Electric Teal (`{colors.accent-teal}` — #00f2fe).
 3. **Glassmorphism & Depth**: Surfaces utilize translucent layers, subtle backdrop blur filters (`backdrop-filter: blur(12px)`), and narrow border rules that keep the application layout visual weight lightweight and aligned.
 
-This design is implemented in the platform's user interfaces and developer documentation.
+This Antigravity design token specification is implemented as an optional selectable CSS theme in [`themes/antigravity.css`](themes/antigravity.css), while the dashboard UI defaults to the warm-editorial **Claude** theme defined in [`src/ui/index.template.html`](src/ui/index.template.html).
 
 ## Colors
 
@@ -278,4 +278,4 @@ The system utilizes **Google Sans Flex** for headings, **Inter** for default par
 ## Component Tokens
 
 - **Border Radius**: Defined hierarchically to structure clean lines: `{rounded.md}` (12px) for input elements and buttons; `{rounded.lg}` (16px) for standard panels and interactive cards; `{rounded.xl}` (24px) for hero elements and dialog frames.
-- **Hairlines**: Consistent thin border borders (`1px solid {colors.hairline}`) isolate content zones without introducing visual noise.
+- **Hairlines**: Consistent thin borders (`1px solid {colors.hairline}`) isolate content zones without introducing visual noise.

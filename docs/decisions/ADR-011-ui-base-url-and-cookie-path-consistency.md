@@ -37,12 +37,14 @@ const basePath = (window as any).__NOCR_BASE_URL__ || "";
 | Endpoint | Path Pattern |
 |----------|-------------|
 | MCP transport | `${basePath}/mcp` |
+| Permissions & session minting | `${basePath}/permissions` |
+| Refresh cookie handoff | `POST ${basePath}/auth/set-refresh` |
 | Routing proxy links | `${basePath}/route/${id}/${path}` |
 | Theme list | `${basePath}/api/themes` |
 | Theme CSS file | `${basePath}/api/themes/${id}.css` |
-| Logout | `${basePath}/logout` |
+| Logout (`POST`-only) | `POST ${basePath}/logout` |
 
-OIDC redirect URIs use `window.location.origin + window.location.pathname`, which implicitly includes the base path since the page itself is served under it.
+OIDC redirect URIs use `` `${window.location.origin}${basePath}/ui` `` (`src/ui/hooks/useOidcAuth.ts`), keeping callbacks aligned with the configured subpath. (`GET ${basePath}/logout` is rejected with `405 Method Not Allowed` per [ADR-032](./ADR-032-unified-proxy-trust-boundary-and-session-isolation.md).)
 
 ### 2. No Hardcoded `localhost` URLs
 
@@ -58,12 +60,12 @@ Analysis confirmed that cookie paths are **consistent** between set and clear op
 
 | Operation | Location | Cookie Path |
 |-----------|----------|-------------|
-| **Set** `nocr_token` | `proxy.ts` / `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/route/${id}/` |
-| **Clear** `nocr_token` | `mcp.ts` / `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/route/${id}/` |
-| **Set** `nocr_sess` | `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
+| **Set** `nocr_token` | `proxy.ts` / `auth.ts` / `proxy-auth.ts` / `ws-proxy.ts` | `Path=${basePrefix}/route/${id}/` |
+| **Clear** `nocr_token` | `mcp.ts` / `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/route/${id}/` and `/` |
+| **Set** `nocr_sess` | `auth.ts` / `proxy-auth.ts` / `ws-proxy.ts` | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
 | **Clear** `nocr_sess` | `mcp.ts` logoutHandler | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
-| **Set** `nocr_refresh` | `mcp.ts` / `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
-| **Clear** `nocr_refresh` | `mcp.ts` / `auth.ts` / `proxy-auth.ts` | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
+| **Set** `nocr_refresh` | `mcp.ts` / `auth.ts` / `proxy-auth.ts` / `ws-proxy.ts` | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
+| **Clear** `nocr_refresh` | `mcp.ts` / `auth.ts` / `proxy-auth.ts` / `ws-proxy.ts` | `Path=${basePrefix}/` (`/` when `basePrefix === ""`) |
 
 Both set and clear use the same paths (with `basePrefix` for workspace-scoped cookies). This works because:
 

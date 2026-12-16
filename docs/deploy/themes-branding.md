@@ -10,7 +10,7 @@ The UI dynamically resolves and merges CSS themes from **three sources** (highes
 
 1. **Kubernetes ConfigMap**: Loaded from a ConfigMap designated via the `THEMES_CONFIGMAP` environment variable.
 2. **Local Directory**: Scanned from the folder designated by the `THEMES_DIR` environment variable (defaults to `themes/` inside the workspace).
-3. **Built-in Catalog**: Hardcoded themes pre-baked into the server (including Vercel, Dracula, Apple, Nord, Stripe, Slack, Notion, and Antigravity).
+3. **Built-in Catalog**: Pre-baked into `themes/` (including `default` Claude plus 10 built-in themes: Antigravity, Apple, Dracula, Linear, Nord, Notion, Slack, Stripe, Superhuman, and Vercel).
 
 If a theme ID collision occurs, the higher-priority source takes precedence (ConfigMap > Local Directory > Built-In).
 
@@ -19,15 +19,15 @@ If a theme ID collision occurs, the higher-priority source takes precedence (Con
 ## 📁 1. Local Theme File Setup
 To add a theme via the local file system:
 1. Create a directory named `themes/` in your execution path (or configure `THEMES_DIR` to point to a custom path).
-2. Save your theme files with a `.css` extension. The file name will be used as the theme ID (e.g. `midnight-cyber.css`).
-3. The server automatically reads the files on startup.
+2. Save your theme files with a `.css` extension matching `^[a-zA-Z0-9_-]+$` (e.g. `midnight-cyber.css`, optional `/* Name: Midnight Cyber */` header).
+3. The server reads `themes/` and `THEMES_CONFIGMAP` dynamically per `/api/themes` request, so changes take effect without restarting pods.
 
 ---
 
 ## ☸️ 2. Kubernetes ConfigMap Theme Setup
 For production deployments, storing themes in a ConfigMap allows you to update styling dynamically without redeploying the pods.
 
-Create a ConfigMap labeled `nogoo9/theme: "true"` or reference its name directly in `THEMES_CONFIGMAP`:
+Create a Kubernetes ConfigMap containing `.css` keys (and `:root` / `:root.dark` using the dashboard's `--paper`, `--card`, `--accent`, etc. CSS variables) and reference its exact name in `THEMES_CONFIGMAP`:
 
 ```yaml
 apiVersion: v1
@@ -36,17 +36,36 @@ metadata:
   name: platform-themes
   namespace: nogoo9
 data:
-  # The key defines the theme ID
-  enterprise-slate: |
+  # Keys must end with .css and match /^[a-zA-Z0-9_-]+\.css$/
+  enterprise-slate.css: |
+    /* Name: Enterprise Slate */
     :root {
-      --canvas: #0f172a;
-      --surface-card: #1e293b;
-      --primary: #10b981;
-      --primary-active: #059669;
+      --paper: #f8fafc;
+      --surface: #f1f5f9;
+      --sunken: #e2e8f0;
+      --card: #ffffff;
+      --ink: #0f172a;
+      --ink-2: #334155;
+      --ink-3: #64748b;
+      --line: #cbd5e1;
+      --line-2: #e2e8f0;
+      --accent: #059669;
+      --accent-press: #047857;
+      --accent-soft: #ecfdf5;
+    }
+    :root.dark {
+      --paper: #0f172a;
+      --surface: #1e293b;
+      --sunken: #020617;
+      --card: #1e293b;
       --ink: #f8fafc;
-      --body: #cbd5e1;
-      --muted: #64748b;
-      --hairline: #334155;
+      --ink-2: #cbd5e1;
+      --ink-3: #64748b;
+      --line: #334155;
+      --line-2: #1e293b;
+      --accent: #10b981;
+      --accent-press: #059669;
+      --accent-soft: #064e3b;
     }
 ```
 

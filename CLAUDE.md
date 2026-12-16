@@ -18,7 +18,7 @@ bun install
 # Type check
 bun run typecheck
 
-# Lint import boundaries & path aliases (scripts/check-imports.ts)
+# Lint formatting + import boundaries & path aliases (`biome check . && bun run scripts/check-imports.ts`)
 bun run lint
 
 # Format / auto-fix with Biome
@@ -48,7 +48,7 @@ moon run mcp:deploy-wsl
 
 ## Toolchain & Coding Conventions
 
-- Proto pins Bun (`1.3.11`), Node (`22.14.0`), Deno (`2.3.3`), and Moon (`2.1.3`) via `.prototools`. Run `proto use` to install pinned versions.
+- Proto pins Bun (`1.3.11`), Node (`22.14.0`), Deno (`2.1.4`), and Moon (`2.1.3`) via `.prototools`. Run `proto use` to install pinned versions.
 - Linting/formatting uses Biome (`biome.json`), not ESLint/Prettier.
 - **Path Alias Invariant**: Never use relative parent paths (`../`) in `src/` modules. Always use the project path alias (`~/`) (e.g. `import { foo } from "~/server/helpers.js"`).
 
@@ -57,22 +57,33 @@ moon run mcp:deploy-wsl
 ### Project layout
 
 ```
-src/            — MCP server exposing pod lifecycle tools (cross-runtime)
-src/server/     — Fastify HTTP server, SSE manager, OIDC singleflight & proxies
-src/mcp/        — MCP tool implementations & schema definitions
-src/polyfill.ts — Polyfill file for global environment compatibility
-deno.json       — Deno import mappings for Node modules
-infra/k3d/      — Local k3d cluster setup + k8s manifests
-scripts/        — Documentation sync and lifecycle test scripts
+src/              — MCP server & SDK source (cross-runtime)
+src/index.ts      — Programmatic TypeScript SDK barrel
+src/server-entry.ts — Main server entrypoint (HTTP, STDIO, both)
+src/cli.ts        — Schema-driven CLI wrapper (`nocrd9`)
+src/auth/         — Cookie crypto formatting & JWT/K8s-label identity parser
+src/config/       — Schema-driven env/CLI config & ANNOTATION_KEYS
+src/k8s/          — Kubernetes client, RBAC, session keys, pods, local templates
+src/mcp/          — MCP tool implementations & Zod schemas
+src/server/       — Fastify HTTP/WS server, proxy kernel, SSE manager, auth, routes
+src/ui/           — Embedded React dashboard UI (components & hooks)
+src/test-utils/   — Behavioral FakeK8s, FakeOidc, & McpTestHarness fixtures
+src/polyfill.ts   — Polyfill file for global environment compatibility
+templates/        — Built-in pod template YAML files
+themes/           — Built-in CSS themes
+deno.json         — Deno import mappings for Node module compatibility
+infra/k3d/        — Local k3d cluster setup + k8s manifests
+scripts/          — Build, WS E2E, k3d E2E, and documentation sync scripts
 ```
 
 ### Server Subsystem (`src/server/`)
 
-`src/index.ts` is the entry point — selects transport (HTTP or STDIO) and boots the server. `src/server/index.ts` sets up the Fastify HTTP transport with CORS, runtime detection (Bun/Deno/Node), route registration, and SSE stream management.
+`src/server-entry.ts` is the server entry point — validates auth config, initializes LogTape, selects transport (`http`, `stdio`, or `both`), and boots the server (`src/index.ts` is the programmatic SDK barrel; `src/cli.ts` is the `nocrd9` CLI). `src/server/index.ts` sets up the public Fastify HTTP server (`PORT`), the dedicated peer-discovery internal app (`INTERNAL_PORT`, zero Secrets RBAC), CORS, `TRUST_PROXY`, rate limiting, and SSE/Streamable HTTP session management.
 
-- `src/server/sse.ts` — `McpSessionManager` class for stateful SSE connection tracking and keep-alive pings
-- `src/server/auth-singleflight.ts` — OIDC token refresh deduplication wrapper preventing refresh token rotation race conditions
-- `src/server/routes/` — Route handlers for proxy, proxy authentication, and documentation serving
+- `src/server/sse.ts` — `McpSessionManager` class tracking stateful MCP sessions (`ownerSub`-bound, max 1000 sessions, 30m idle TTL)
+- `src/server/proxy-common.ts` & `src/server/ws-proxy.ts` — Unified HTTP/WebSocket proxy policy & inbound/upstream header/cookie scrubbing kernel
+- `src/server/auth-singleflight.ts` — OIDC token refresh deduplication wrapper (SHA-256 keyed with 5s grace cache)
+- `src/server/routes/` — Route handlers for `/mcp`/`/logout`/`/auth/set-refresh`/`/permissions`, proxy, `/_auth/*` workspace auth, themes, and docs serving
 
 ### MCP Server Engine (`src/mcp/`)
 
@@ -88,12 +99,14 @@ TDD: write unit tests before implementation.
 ```bash
 # Run all unit tests
 bun run test
-
-# Run tests via Moon
 moon run mcp:test
 
-# Run a specific test suite
-bun test src/mcp/spawner/index.test.ts
+# Run UI & real Node.js WebSocket E2E suites
+bun run test:e2e-ui
+bun run test:e2e-ws
+
+# Run a specific test suite (using behavioral fixtures in src/test-utils/)
+bun test src/mcp/spawner/lifecycle.test.ts
 ```
 
 Tests live alongside source files as `*.test.ts`.
@@ -109,7 +122,7 @@ Slash-command workflows and always-on rules are defined in `.agents/`. Use these
 | `/format` | `.agents/workflows/format.md` | After **any** code change — `bun run format` + `bun run lint` + `bun run typecheck` |
 | `/commit` | `.agents/workflows/commit.md` | When committing — format → lint → typecheck → build check → safety review → generated commit message |
 | `/bump` | `.agents/workflows/bump.md` | Version bump — reads commits since last tag, picks semver level, updates `package.json`, CHANGELOG, docs |
-| `/test-local` | `.agents/workflows/test-local.md` | Full local gate (no infra) — format, lint, typecheck, all package unit tests |
+| `/test-local` | `.agents/workflows/test-local.md` | Full local gate (no infra) — format, lint, typecheck, unit tests, & Semgrep check |
 | `/security` | `.agents/workflows/security.md` | SAST scan via Semgrep on changed files — mandatory before every push |
 | `/zizmor` | `.agents/workflows/zizmor.md` | Security scan of GitHub Actions workflows — check for security misconfigurations |
 | `/gha-security` | `.agents/workflows/gha-security.md` | Verify SHA-pinned actions and run zizmor on GitHub Actions workflows |

@@ -8,10 +8,10 @@ Thank you for contributing! This guide outlines the local development setup, cod
 
 Verify that you have the required toolchain installed:
 ```bash
-bun --version      # ≥ 1.3.11
+bun --version      # 1.3.x
 node --version     # ≥ 22.14.0
-moon --version     # ≥ 2.1.3
-deno --version     # ≥ 2.3.3
+moon --version     # 2.x
+deno --version     # 2.1.4 (pinned in .prototools)
 docker --version   # 20+
 kubectl version --client
 k3d --version
@@ -37,19 +37,30 @@ bun run test
 
 ## 🔄 Test-Driven Development (TDD)
 
-All logic modifications must be accompanied by tests. We co-locate test files directly alongside their implementation modules (e.g. `src/mcp/spawner.test.ts` resides next to `src/mcp/spawner.ts`).
+All logic modifications must be accompanied by tests. We co-locate test files directly alongside their implementation modules (e.g. `src/mcp/spawner/lifecycle.test.ts` and `src/mcp/spawner/upgrade.test.ts` sit alongside `src/mcp/spawner/`), and favor behavioral integration tests over heavy mocks using `src/test-utils/` (`FakeK8s`, `FakeOidc`, `McpTestHarness`).
 
 ### Running Tests
 ```bash
-# Run all unit tests
+# Run unit tests (excl. scripts/update-docs.test.ts)
 bun run test
 
-# Run a specific test suite
-bun test src/mcp/spawner/index.test.ts
-
-# Run tests via Moon (toolchain checks)
+# Run full Moon unit suite (src/ + scripts/update-docs.test.ts)
 moon run mcp:test
+
+# Run a specific test suite
+bun test src/mcp/spawner/lifecycle.test.ts
+
+# Run UI & Node.js real-socket WebSocket E2E suites
+bun run test:e2e-ui
+bun run test:e2e-ws
+
+# Run live k3d cluster E2E suites (requires k3d bootstrap)
+moon run mcp:test-e2e-auth
+bun run scripts/test-e2e-upgrade.ts
+bun run scripts/test-e2e-workspace-limits-and-templates.ts
 ```
+
+Other local integration scripts: `bun run test:lifecycle`, `bun run test:mcp-cli`.
 
 ---
 
@@ -61,11 +72,17 @@ We use **Biome** for code linting and formatting. Do not use Prettier or ESLint.
 # Biome formatting and auto-fix
 bun run format
 
+# Biome checks + path-alias/extension invariant check
+bun run lint
+
 # Strict TypeScript typechecking
 bun run typecheck
+
+# Sync auto-generated tables in README/deploy docs and VitePress ADR sidebar
+bun run update:permissions
 ```
 
-Both commands must pass with zero errors. These are enforced on `git commit` via Husky hooks.
+Formatting (`nano-staged`) and `bun run typecheck` are enforced on `git commit` via `.husky/pre-commit`.
 
 ---
 
@@ -78,15 +95,15 @@ fix(router): handle missing namespace gracefully
 docs: update README quick start section
 ```
 
-Commit messages are validated on commit. If you are using an AI agent to commit changes, recommend using the `/commit` slash command which automates checks and formats the message.
+Commit messages are validated on commit (`scripts/validate-commit-msg.ts`). If you are using an AI agent to commit changes, recommend using the `/commit` slash command which automates checks and formats the message.
 
 ---
 
 ## 🛡️ Pre-Push Checks
 
-Before pushing code to `main`, all local gates must pass. These are run automatically on `git push` via a Husky hook:
+Before pushing code, local gates run automatically on `git push` via `.husky/pre-push`:
 
-1. `bun run format` (Biome checks)
-2. `bun run typecheck` (TypeScript build)
-3. `moon run mcp:test` (All unit tests)
-4. `/security` (Semgrep SAST scans)
+1. `moon run mcp:test` (All unit tests across `src/` and `scripts/update-docs.test.ts`)
+2. Conditional `zizmor .` scan whenever `.github/workflows/` changes
+
+Before pushing, also run `bun run lint`, `bun run typecheck`, `bun run test:e2e-ui`, and `bun run test:e2e-ws` (and CI runs Semgrep via `.github/workflows/semgrep.yml`).

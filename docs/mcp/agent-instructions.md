@@ -18,15 +18,11 @@ You are connected to the `no-crd` MCP server, which enables you to orchestrate K
 - Prefer lightweight images (e.g. `alpine`, `node:alpine`, `python:slim`) to optimize pod download and startup times.
 - Always use the `create_pod_from_template` or `spawn_workspace` tools instead of generating standard container specs from scratch whenever a template exists.
 
-### 2. Isolation & managed-by Mode
-- All pods you create MUST be labeled for ownership tracking. The spawner does this automatically. If you create a raw pod using `create_pod`, you must include:
-  ```json
-  "labels": {
-    "nogoo9/managed-by": "nogoo9-spawner",
-    "nogoo9/type": "workspace"
-  }
-  ```
-- Do not attempt to query or edit unmanaged pods unless explicitly instructed.
+### 2. Isolation & Managed-Only Guardrails
+- Always use `spawn_workspace` (or `create_pod_from_template`) to launch workspace pods.
+- Do **not** pass reserved `app` or `nogoo9/*` labels (or reserved `nogoo9/*` annotations other than `nogoo9/workspace-name`) to `create_pod` or `patch_pod`: the server automatically stamps `nogoo9/managed-by: "nogoo9-spawner"` and `nogoo9/user-sub`, and rejects caller-supplied reserved keys (`assertNoReservedPodLabels` / `assertNoReservedPodAnnotations`).
+- Non-admin callers must not set privileged security fields (`privileged: true`, `hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `serviceAccountName`, `nodeName`, or `automountServiceAccountToken: true`).
+- Do not attempt to query or edit unmanaged pods unless `MANAGED_ONLY=false` and explicitly instructed.
 
 ### 3. Graceful Cleanup
 - Always shut down workspaces you are done testing using `stop_workspace` to save cluster resources.

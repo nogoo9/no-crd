@@ -27,13 +27,13 @@ As the `@nogoo9/no-crd` project matured, several development and operational gap
 3. **Safe Workspace Upgrade Flow (`upgrade_workspace` & `upgrade_all_workspaces`)**:
    - **PVC Preservation**: Resolved and preserved the exact volume mounts and PersistentVolumeClaims associated with the workspace pod.
    - **Environment Variable Merging**: Preserved all custom environment variables supplied during spawn, while appending any new template-level defaults.
-   - **Safe Pod Lifecycle Handling**: Initiated pod deletion and polled `readNamespacedPod` until it threw a `404 Not Found` before spawning the new pod. This guarantees volume attachments are unlocked.
+   - **Safe Pod Lifecycle Handling (superseded by [ADR-024](./ADR-024-non-blocking-workspace-template-upgrade.md))**: Originally initiated blocking delete -> `readNamespacedPod` `404` polling -> recreate for all upgrades. Under ADR-024 (`src/mcp/spawner/upgrade.ts`), upgrades are non-blocking (`status: "upgrading"`): PVC-backed specs still delete and poll for `404` before spawning, while non-PVC specs upgrade side-by-side with fast-fail rollback on `ImagePullBackOff` / terminal container errors.
    - **Failure Handling**: If recreating fails, the workspace transitions to `Failed` status and displays the error log.
 4. **Automatic STDIO Transport Auth Bypass**:
    - Configured `config.auth.enabled` to return `false` dynamically if `TRANSPORT` is `"stdio"`. This allows local developer tools (like the MCP Inspector) to run commands natively without authentication payloads, while preserving security since STDIO is strictly isolated to the host process.
 5. **Root-Level OAuth Metadata & CORS Resolution**:
-   - Intercepted requests to `/.well-known/oauth-protected-resource` and its subpaths (like `/mcp`) globally in the `onRequest` Fastify hook.
-   - Resolved correct resource parameters, set `Access-Control-Allow-Origin: *`, and returned the JSON metadata directly to avoid prefix routing or 404 CORS failures.
+   - Intercepted requests to `/.well-known/oauth-protected-resource` and its subpaths (as well as prefixed `${basePrefix}/.well-known/oauth-protected-resource`) in `src/server/index.ts` and `src/server/routes/mcp.ts`.
+   - Resolved resource metadata via `buildOAuthProtectedResourceMetadata()` and applied `setCorsHeaders(reply)` (`config.cors.origin`, defaulting to `*` unless restricted) to avoid prefix routing or CORS failures.
 
 ## Alternatives Considered
 

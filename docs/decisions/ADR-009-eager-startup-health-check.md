@@ -34,13 +34,14 @@ The startup sequence is now:
 ```
 startHttpServer()
   → Validate K8s API connectivity (listPods probe)
+  → Schedule background workspace upgrade reconciliation (reconcileStartupWorkspaces)
   → Create MCP server (evaluatePermissions)
-  → Register UI app
-  → Bind Fastify to port
-  → Log "listening"
+  → Register UI app & HTTP/proxy routes
+  → Bind Fastify to public PORT (log "listening")
+  → Resolve session key in background (if env/Secret empty, run peer discovery & bind INTERNAL_PORT)
 ```
 
-If any step fails, the process exits with a clear error before binding the port.
+If any eager K8s API or permission check fails before binding, the process exits with a clear error. After binding `PORT`, `/healthz` (and `/mcp/healthz`) returns `503 Service Unavailable` until the session signing key finishes resolving (see [ADR-022](./ADR-022-session-key-health-readiness.md)).
 
 ### Stateless mode exception
 
@@ -51,7 +52,7 @@ In `STATELESS=true` mode, a new MCP server is created per-request by design, so 
 ### Keep lazy initialization with a separate readiness probe
 - Pros: No startup delay; K8s readiness probe handles the problem.
 - Cons: Requires a custom `/healthz` endpoint; the actual failure reason is hidden from logs; operators still have to correlate probe failures with K8s API issues.
-- **Rejected**: Adds complexity without solving the observability problem.
+- **Superseded in part by [ADR-022](./ADR-022-session-key-health-readiness.md)**: `/healthz` and `/mcp/healthz` were later added specifically as lightweight Kubernetes readiness probes gating `sessionKeyReadyPromise` (`503` while peer discovery resolves).
 
 ### Retry loop with backoff at startup
 - Pros: Handles transient API server unavailability (e.g., during cluster bootstrap).
